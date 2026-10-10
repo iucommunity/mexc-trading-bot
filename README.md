@@ -48,6 +48,14 @@ copy .env.example .env                 # API keys (git-ignored)
   are left alone. Sells never exceed the coins the bot itself bought.
 - **Live pre-flight.** Live mode refuses to start new grids if free USDT is below their budget.
 
+**Run 24/7 on Windows** (starts at boot, restarts after crashes, no login needed), from an
+elevated PowerShell in the repo folder:
+
+```powershell
+.\scripts\install-windows-task.ps1      # add -ConfirmLive when config.yaml says mode: live
+.\scripts\uninstall-windows-task.ps1    # stop and remove; saved state is kept
+```
+
 Going live, in order:
 1. Create a MEXC API key with **spot trading only**, withdrawals **disabled**, IP-whitelisted
    to this server. Put it in `.env`.
