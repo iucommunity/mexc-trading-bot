@@ -31,12 +31,12 @@ class TelegramClient:
     def mask(self, text: str) -> str:
         return text.replace(self._token, "***")
 
-    async def call(self, method: str, timeout: float = 15, **params) -> object:
+    async def call(self, method: str, http_timeout: float = 15, **params) -> object:
         if self._session is None:
             self._session = aiohttp.ClientSession()
         url = API.format(token=self._token, method=method)
         try:
-            async with self._session.post(url, json=params, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            async with self._session.post(url, json=params, timeout=aiohttp.ClientTimeout(total=http_timeout)) as resp:
                 data = await resp.json(content_type=None)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             raise TelegramError(self.mask(f"{type(e).__name__}: {e}")) from None
@@ -51,7 +51,7 @@ class TelegramClient:
         params = {"timeout": timeout, "allowed_updates": ["message"]}
         if offset is not None:
             params["offset"] = offset
-        return await self.call("getUpdates", timeout=timeout + 10, **params)
+        return await self.call("getUpdates", http_timeout=timeout + 10, **params)
 
     async def close(self) -> None:
         if self._session is not None:

@@ -93,3 +93,38 @@ async def test_manual_stop_survives_restart():
     del saved["manual_stop"]  # snapshot from an older version
     fresh.restore(saved)
     assert not fresh.manual_stop
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self, content_type=None):
+        return self.payload
+
+
+class FakeSession:
+    def __init__(self):
+        self.calls = []
+
+    def post(self, url, json, timeout):
+        self.calls.append((url, json, timeout.total))
+        return FakeResponse({"ok": True, "result": []})
+
+
+async def test_get_updates_sends_long_poll_and_http_timeouts_separately():
+    from mexcbot.notify.telegram import TelegramClient
+
+    session = FakeSession()
+    client = TelegramClient("123:SECRET", session)
+    assert await client.get_updates(7, timeout=25) == []
+    url, body, http_timeout = session.calls[0]
+    assert url.endswith("/getUpdates")
+    assert body["timeout"] == 25 and body["offset"] == 7
+    assert http_timeout == 35
