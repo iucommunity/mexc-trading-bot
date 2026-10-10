@@ -63,21 +63,24 @@ class GridBot:
         self.last_price: Decimal | None = None
         self._trend_cache: tuple[int, bool] | None = None  # (day number, uptrend?)
         self._uptrend: bool | None = None  # hysteresis state, None until first evaluated
+        # Drained by the runner: fills for the trade journal, notable events for logs/alerts.
+        self.journal: list[Fill] = []
+        self.events: list[tuple[int, str, str]] = []
 
     # ----- lifecycle -------------------------------------------------------------------
 
     async def start(self) -> None:
+        price = await self.broker.last_price(self.symbol)
+        self.last_price = price
         if not await self.trend_ok():
             if self.state is not GridState.WAITING:
-                self.log.info("price is below its %d-day average - waiting for an uptrend", self.settings.trend.sma_days)
+                self._event("waiting", f"price is below its {self.settings.trend.sma_days}-day average - "
+                                       f"waiting in {self.market.quote} for an uptrend")
             if self.base > 0:
-                self.last_price = await self.broker.last_price(self.symbol)
                 await self._sell_all_base()
             self.state = GridState.WAITING
             return
 
-        price = await self.broker.last_price(self.symbol)
-        self.last_price = price
         r = self.settings.range
         if r.mode == "fixed":
             lower, upper = price * (1 - r.down_pct / 100), price * (1 + r.up_pct / 100)
@@ -94,11 +97,11 @@ class GridBot:
         self.stopped_at_ms = None
         self.buys_paused = False
 
-        self.log.info(
-            "grid started @ %s: %s levels %s..%s, %.2f %s per level, stop-loss below %s",
-            price, len(engine.levels), engine.lower, engine.upper,
-            engine.quote_per_slot, self.market.quote, self.market.round_price(self.stop_price),
-        )
+        self._event("grid_started", (
+            f"grid started @ {price}: {len(engine.levels)} levels {engine.lower}..{engine.upper}, "
+            f"{engine.quote_per_slot:.2f} {self.market.quote} per level, "
+            f"stop-loss below {self.market.round_price(self.stop_price)}"
+        ))
         for intent in engine.open_orders():
             await self._place(intent)
 
@@ -108,8 +111,9 @@ class GridBot:
             await self._maybe_restart()
             return
         if self.state is GridState.WAITING:
+            self.last_price = await self.broker.last_price(self.symbol)
             if await self.trend_ok():
-                self.log.info("price is back above its %d-day average - starting grid", self.settings.trend.sma_days)
+                self._event("uptrend", f"price is back above its {self.settings.trend.sma_days}-day average - starting grid")
                 await self.start()
             return
         if self.state is not GridState.RUNNING:
@@ -117,6 +121,12 @@ class GridBot:
 
         for fill in await self.broker.poll_fills(self.symbol):
             await self._on_fill(fill)
+
+        for order_id in await self.broker.lost_orders(self.symbol):
+            slot = self.orders.pop(order_id, None)
+            if slot is not None:
+                self._event("order_lost", f"order {order_id} for slot {slot} was cancelled outside the bot - replacing it")
+                self.pending[slot] = self.engine.slots[slot].next_order()
 
         for intent in list(self.pending.values()):
             await self._place(intent)
@@ -133,7 +143,7 @@ class GridBot:
 
     # ----- events ----------------------------------------------------------------------
 
-    async def _on_fill(self, fill: Fill) -> None:
+    async def _on_fill(self, fill: Fill, place_next: bool = True) -> None:
         slot = self.orders.pop(fill.order_id, None)
         if slot is None:
             self.log.warning("fill for unknown order %s ignored", fill.order_id)
@@ -148,13 +158,12 @@ class GridBot:
             )
         else:
             self.log.debug("buy filled slot %d @ %s", slot, fill.price)
-        await self._place(next_intent)
+        if place_next:
+            await self._place(next_intent)
 
     async def _stop_loss(self, price: Decimal) -> None:
-        self.log.warning(
-            "STOP-LOSS: price %s fell below %s - selling all %s",
-            price, self.market.round_price(self.stop_price), self.market.base,
-        )
+        self._event("stop_loss", f"STOP-LOSS: price {price} fell below "
+                    f"{self.market.round_price(self.stop_price)} - selling all {self.market.base}", logging.WARNING)
         await self._go_flat()
         self.stop_losses += 1
         self.state = GridState.STOPPED
@@ -180,7 +189,7 @@ class GridBot:
             await self._rebuild()
         elif not uptrend and not self.buys_paused:
             if trend.on_downtrend == "exit":
-                self.log.info("price fell below its %d-day average - exiting to %s", trend.sma_days, self.market.quote)
+                self._event("trend_exit", f"price fell below its {trend.sma_days}-day average - exiting to {self.market.quote}")
                 await self._go_flat()
                 self.trend_exits += 1
                 self.state = GridState.WAITING
@@ -191,8 +200,11 @@ class GridBot:
     async def _pause_buys(self) -> None:
         for order_id, slot in list(self.orders.items()):
             if not self.engine.slots[slot].holding_base:  # this slot's resting order is a buy
-                await self.broker.cancel(self.symbol, order_id)
-                del self.orders[order_id]
+                fill = await self.broker.cancel(self.symbol, order_id)
+                if fill:  # it filled before the cancel landed: keep the coins, sell them later
+                    await self._on_fill(fill)
+                else:
+                    del self.orders[order_id]
         self.pending = {k: v for k, v in self.pending.items() if v.side is Side.SELL}
         self.buys_paused = True
 
@@ -208,6 +220,56 @@ class GridBot:
         await self._sell_all_base()
         self._retire_engine()
         self.buys_paused = False
+
+    # ----- persistence -----------------------------------------------------------------
+
+    def to_dict(self) -> dict:
+        return {
+            "state": self.state.value,
+            "engine": self.engine.to_dict() if self.engine else None,
+            "orders": self.orders,
+            "pending": {str(k): [i.side.value, str(i.price), str(i.amount)] for k, i in self.pending.items()},
+            "buys_paused": self.buys_paused,
+            "initial_budget": str(self.initial_budget),
+            "quote": str(self.quote),
+            "base": str(self.base),
+            "retired_profit": str(self._retired_profit),
+            "retired_round_trips": self._retired_round_trips,
+            "stop_losses": self.stop_losses,
+            "trend_exits": self.trend_exits,
+            "rebuilds": self.rebuilds,
+            "stopped_at_ms": self.stopped_at_ms,
+            "last_price": str(self.last_price) if self.last_price is not None else None,
+            "uptrend": self._uptrend,
+        }
+
+    def restore(self, data: dict) -> None:
+        """Resume from a saved snapshot (the broker must be told about `self.orders`)."""
+        self.state = GridState(data["state"])
+        self.engine = GridEngine.from_dict(self.market, data["engine"]) if data["engine"] else None
+        self.orders = dict(data["orders"])
+        self.pending = {
+            int(k): OrderIntent(int(k), Side(side), Decimal(price), Decimal(amount))
+            for k, (side, price, amount) in data["pending"].items()
+        }
+        self.buys_paused = data["buys_paused"]
+        self.initial_budget = Decimal(data["initial_budget"])
+        self.quote = Decimal(data["quote"])
+        self.base = Decimal(data["base"])
+        self._retired_profit = Decimal(data["retired_profit"])
+        self._retired_round_trips = data["retired_round_trips"]
+        self.stop_losses = data["stop_losses"]
+        self.trend_exits = data["trend_exits"]
+        self.rebuilds = data["rebuilds"]
+        self.stopped_at_ms = data["stopped_at_ms"]
+        self.last_price = Decimal(data["last_price"]) if data["last_price"] is not None else None
+        self._uptrend = data["uptrend"]
+        if self.state is GridState.RUNNING and self.engine is None:
+            self.state = GridState.NEW  # interrupted mid-rebuild: start again
+
+    def _event(self, kind: str, message: str, level: int = logging.INFO) -> None:
+        self.log.log(level, message)
+        self.events.append((self.broker.now_ms(), kind, message))
 
     # ----- helpers ---------------------------------------------------------------------
 
@@ -315,7 +377,9 @@ class GridBot:
 
     async def _cancel_all(self) -> None:
         for order_id in list(self.orders):
-            await self.broker.cancel(self.symbol, order_id)
+            fill = await self.broker.cancel(self.symbol, order_id)
+            if fill:  # filled before the cancel landed: account for it before selling or rebuilding
+                await self._on_fill(fill, place_next=False)
         self.orders.clear()
         self.pending.clear()
 
@@ -334,5 +398,7 @@ class GridBot:
             self.base -= fill.amount
         if fill.fee_currency == self.market.base:
             self.base -= fill.fee
-        else:
+        elif fill.fee_currency == self.market.quote:
             self.quote -= fill.fee
+        # Fees in another currency (e.g. MX discount) don't touch this grid's balances.
+        self.journal.append(fill)

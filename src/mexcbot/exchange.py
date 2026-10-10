@@ -26,6 +26,11 @@ class MexcClient:
         self._ex = ccxt.mexc(params)
         self.markets: dict[str, MarketInfo] = {}
 
+    @property
+    def exchange(self) -> ccxt.mexc:
+        """The underlying ccxt client (used by the live broker for orders)."""
+        return self._ex
+
     async def __aenter__(self) -> MexcClient:
         return self
 

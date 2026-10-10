@@ -34,6 +34,9 @@ class ScriptedBroker:
     async def cancel(self, symbol, order_id):
         self.exchange.cancel(order_id)
 
+    async def lost_orders(self, symbol):
+        return []
+
     async def market(self, symbol, side, amount):
         return self.exchange.market(symbol, side, amount, self.price, self.t)
 

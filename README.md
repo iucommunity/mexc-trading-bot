@@ -29,8 +29,31 @@ copy .env.example .env                 # API keys (git-ignored)
 
 .\.venv\Scripts\python -m mexcbot check   # verify config, MEXC connectivity and API key
 .\.venv\Scripts\python -m mexcbot run     # run the grid bot (paper mode by default)
+.\.venv\Scripts\python -m mexcbot status  # saved state, recent events and fills
 .\.venv\Scripts\python -m pytest          # run tests
 ```
+
+## Running
+
+**Paper mode** (`mode: paper`, the default) simulates orders against live MEXC prices.
+**Live mode** (`mode: live`) places real orders and must be started with `--confirm-live`.
+
+- **Resumes after crashes and reboots.** Every cycle saves each grid (levels, open orders,
+  balances, counters) to `data/state-<mode>.db`. Paper and live never share state. To start
+  paper trading from scratch, stop the bot and delete `data/state-paper.db`.
+- **Reconciles with the exchange.** Fills and cancellations that happened while the bot was
+  offline are picked up on the next cycle; an order cancelled by hand is re-placed.
+- **Only touches its own orders and coins.** Bot orders carry a `mxbot…` client id; untracked
+  bot orders (e.g. from a placement that timed out) are cancelled, and orders you place by hand
+  are left alone. Sells never exceed the coins the bot itself bought.
+- **Live pre-flight.** Live mode refuses to start new grids if free USDT is below their budget.
+
+Going live, in order:
+1. Create a MEXC API key with **spot trading only**, withdrawals **disabled**, IP-whitelisted
+   to this server. Put it in `.env`.
+2. `mexcbot check` confirms the key and shows balances.
+3. Set `mode: live` and a small `capital_usdt` in `config.yaml`.
+4. `mexcbot run --confirm-live`.
 
 ## Strategy: grid trading
 
@@ -101,6 +124,8 @@ src/mexcbot/
   broker/
     base.py         Broker interface shared by paper / backtest / live
     paper.py        simulated exchange (conservative fills, MEXC fee model)
+    live.py         real MEXC orders: client ids, fill polling, orphan sweep, exact fees
+  store.py          SQLite state, trade journal, events, equity history
   backtest/
     data.py         history download (checksummed), daily resampling, MEXC parity check
     simulate.py     replays 1m candles through GridBot, skipping idle candles

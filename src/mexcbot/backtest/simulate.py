@@ -40,8 +40,12 @@ class BacktestBroker:
     async def place_limit(self, symbol: str, side: Side, price: Decimal, amount: Decimal) -> str:
         return self.exchange.place_limit(symbol, side, price, amount)
 
-    async def cancel(self, symbol: str, order_id: str) -> None:
+    async def cancel(self, symbol: str, order_id: str):
         self.exchange.cancel(order_id)
+        return None
+
+    async def lost_orders(self, symbol: str) -> list[str]:
+        return []
 
     async def market(self, symbol: str, side: Side, amount: Decimal):
         return self.exchange.market(symbol, side, amount, to_decimal(self._row()[CLOSE]), self.now_ms())

@@ -10,12 +10,10 @@ import sys
 import ccxt.async_support as ccxt
 
 from mexcbot import __version__
-from mexcbot.broker.paper import PaperBroker, PaperExchange
 from mexcbot.config import ConfigError, Mode, Secrets, load_config, validate_runtime
 from mexcbot.exchange import MexcClient
-from mexcbot.grid.bot import GridBot
 from mexcbot.logging_setup import setup_logging
-from mexcbot.runner import log_status, run_bots
+from mexcbot.runner import run_trading, state_path
 
 log = logging.getLogger("mexcbot")
 
@@ -58,31 +56,61 @@ async def cmd_check(config_path: str) -> int:
     return 0
 
 
-async def cmd_run(config_path: str) -> int:
+async def cmd_run(config_path: str, confirm_live: bool) -> int:
     config = load_config(config_path)
     secrets = Secrets()
     validate_runtime(config, secrets)
-    if config.mode is Mode.LIVE:
-        raise ConfigError("live trading is not implemented yet - set mode: paper")
+    if config.mode is Mode.LIVE and not confirm_live:
+        raise ConfigError("mode is 'live' - this trades real money. Re-run with --confirm-live to proceed.")
     setup_logging(config.log_dir, config.log_level)
 
     log.info(
-        "mexcbot %s starting | mode=%s | capital=%s USDT | reserve=%s%%",
-        __version__, config.mode.value, config.capital_usdt, config.reserve_pct,
+        "mexcbot %s starting | mode=%s | capital=%s USDT | reserve=%s%% | state=%s",
+        __version__, config.mode.value, config.capital_usdt, config.reserve_pct, state_path(config),
     )
-    log.warning("paper mode: simulated orders on live prices; state resets on restart")
+    if config.mode is Mode.LIVE:
+        log.warning("LIVE MODE: placing real orders on MEXC")
+    await run_trading(config, secrets)
+    return 0
 
-    async with MexcClient(secrets) as client:
-        markets = await client.load_markets(config.symbols)
-        broker = PaperBroker(client, PaperExchange(markets, {"USDT": config.capital_usdt}))
-        bots = [
-            GridBot(s, markets[s], config.grid_for(s), config.budget_for(s), broker)
-            for s in config.symbols
-        ]
-        try:
-            await run_bots(bots, config.poll_interval_sec, config.status_interval_min)
-        finally:
-            log_status(bots)
+
+def cmd_status(config_path: str) -> int:
+    """Summarise the saved state without contacting the exchange."""
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    from mexcbot.store import StateStore
+
+    config = load_config(config_path)
+    path = state_path(config)
+    if not path.exists():
+        print(f"No saved state yet for mode '{config.mode.value}' ({path}).")
+        return 0
+    store = StateStore(path)
+    fmt_ts = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    print(f"mode: {config.mode.value}   state: {path}")
+    total = Decimal(0)
+    for symbol in config.symbols:
+        data = store.load_bot(symbol)
+        if not data:
+            print(f"  {symbol}: not started")
+            continue
+        price = Decimal(data["last_price"] or 0)
+        equity = Decimal(data["quote"]) + Decimal(data["base"]) * price
+        budget = Decimal(data["initial_budget"])
+        total += equity
+        trips = data["retired_round_trips"] + ((data["engine"] or {}).get("round_trips") or 0)
+        print(f"  {symbol}: {data['state']}{' (buys paused)' if data['buys_paused'] else ''}  "
+              f"equity {equity:.2f} USDT ({(equity / budget - 1) * 100:+.2f}%)  price {price}  "
+              f"round trips {trips}  open orders {len(data['orders'])}  "
+              f"stop-losses {data['stop_losses']}  trend exits {data['trend_exits']}")
+    print("recent events:")
+    for ts, symbol, kind, message in store.recent_events(8):
+        print(f"  {fmt_ts(ts)}  {symbol:9s} {message}")
+    print("recent fills:")
+    for ts, symbol, side, price, amount in store.recent_fills(8):
+        print(f"  {fmt_ts(ts)}  {symbol:9s} {side:4s} {amount} @ {price}")
+    store.close()
     return 0
 
 
@@ -196,7 +224,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-c", "--config", default="config.yaml", help="path to config YAML")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="verify config, connectivity and API key")
-    sub.add_parser("run", help="run the grid bot")
+    run = sub.add_parser("run", help="run the grid bot (resumes saved state)")
+    run.add_argument("--confirm-live", action="store_true", help="required when mode is 'live'")
+    sub.add_parser("status", help="show the saved bot state and recent activity")
     dl = sub.add_parser("download-data", help="download 1-minute history for backtesting")
     dl.add_argument("--months", type=int, default=36)
     bt = sub.add_parser("backtest", help="walk-forward backtest + HTML report")
@@ -216,14 +246,16 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_backtest(args.config, args.months, args.out, args.workers)
         if args.command == "report":
             return cmd_report(args.json_path, args.out)
+        if args.command == "status":
+            return cmd_status(args.config)
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
 
-    commands = {"check": cmd_check, "run": cmd_run}
+    coro = cmd_check(args.config) if args.command == "check" else cmd_run(args.config, args.confirm_live)
     try:
         # aiodns (used by ccxt/aiohttp) needs a selector loop on Windows.
-        return asyncio.run(commands[args.command](args.config), loop_factory=asyncio.SelectorEventLoop)
+        return asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2

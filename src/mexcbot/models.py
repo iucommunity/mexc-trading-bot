@@ -23,6 +23,11 @@ class Fill:
     fee_currency: str
     timestamp_ms: int
 
+    def to_dict(self) -> dict:
+        return {"order_id": self.order_id, "symbol": self.symbol, "side": self.side.value,
+                "price": str(self.price), "amount": str(self.amount), "fee": str(self.fee),
+                "fee_currency": self.fee_currency, "timestamp_ms": self.timestamp_ms}
+
 
 @dataclass(frozen=True)
 class Candle:

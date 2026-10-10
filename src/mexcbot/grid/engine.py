@@ -110,6 +110,33 @@ class GridEngine:
                 s.sell_amount = s.buy_amount
                 s.cost = s.buy_amount * avg_price
 
+    def to_dict(self) -> dict:
+        return {
+            "levels": [str(p) for p in self.levels],
+            "quote_per_slot": str(self.quote_per_slot),
+            "realized_profit": str(self.realized_profit),
+            "round_trips": self.round_trips,
+            "slots": [
+                [s.index, str(s.buy_price), str(s.sell_price), str(s.buy_amount), s.holding_base, str(s.sell_amount), str(s.cost)]
+                for s in self.slots
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, market: MarketInfo, data: dict) -> GridEngine:
+        """Restore a saved engine exactly (no re-planning or minimum checks)."""
+        engine = cls.__new__(cls)
+        engine.market = market
+        engine.levels = [Decimal(p) for p in data["levels"]]
+        engine.quote_per_slot = Decimal(data["quote_per_slot"])
+        engine.realized_profit = Decimal(data["realized_profit"])
+        engine.round_trips = data["round_trips"]
+        engine.slots = [
+            Slot(i, Decimal(bp), Decimal(sp), Decimal(ba), hb, Decimal(sa), Decimal(c))
+            for i, bp, sp, ba, hb, sa, c in data["slots"]
+        ]
+        return engine
+
     def open_orders(self) -> list[OrderIntent]:
         return [s.next_order() for s in self.slots]
 
