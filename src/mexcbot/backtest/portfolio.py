@@ -234,3 +234,88 @@ def daily_walk_forward(
         picks.append(pick)
     ts, eq = np.concatenate(ts_parts), np.concatenate(eq_parts)
     return {"picks": picks, "ts": ts, "equity": eq, "metrics": compute_metrics(ts, eq, samples_per_day=1)}
+
+
+# ----- trend core with risk overlays -----------------------------------------------------
+
+
+def trend_core(
+    panel: Panel,
+    sma_in: int = 50,
+    sma_out: int | None = None,
+    vol_target: float | None = None,
+    vol_days: int = 30,
+    crash_pct: float | None = None,
+    crash_days: int = 20,
+    cooldown_days: int = 10,
+    budget: list[float] | None = None,
+) -> np.ndarray:
+    """Hold each asset (its `budget` share, default 1/N) in an uptrend, with optional risk overlays:
+
+    - sma_out: "slow in, fast out" - enter above the sma_in average, exit below the
+      (shorter) sma_out average.
+    - vol_target: scale each position by target / realised volatility (max 1x).
+    - crash_pct: circuit breaker - exit when the close falls this far below its highest
+      close of the last `crash_days`, then stay out for `cooldown_days`.
+    """
+    close = panel.close
+    ma_in = rolling_mean(close, sma_in)
+    ma_out = rolling_mean(close, sma_out) if sma_out else ma_in
+    roll_max = np.full_like(close, np.nan)
+    if crash_pct is not None:
+        for t in range(len(close)):
+            roll_max[t] = np.nanmax(close[max(0, t - crash_days + 1):t + 1], axis=0)
+    n = close.shape[1]
+    on = np.zeros(n, dtype=bool)
+    blocked_until = np.full(n, -1)
+    state = np.zeros(close.shape, dtype=bool)
+    for t in range(len(close)):
+        c = close[t]
+        ok = ~np.isnan(c) & ~np.isnan(ma_in[t]) & ~np.isnan(ma_out[t])
+        enter = ok & (c > ma_in[t]) & (t > blocked_until)
+        leave = ~ok | (c < ma_out[t])
+        if crash_pct is not None:
+            crash = ok & (c < roll_max[t] * (1 - crash_pct))
+            blocked_until = np.where(crash & on, t + cooldown_days, blocked_until)
+            leave = leave | crash
+        on = np.where(on, ~leave, enter & ~leave)
+        state[t] = on
+    if budget is None:
+        listed = ~np.isnan(close)
+        share = 1.0 / np.maximum(listed.sum(axis=1, keepdims=True), 1)
+    else:
+        share = np.asarray(budget, dtype=float)[None, :]
+    w = np.where(state, share, 0.0)
+    if vol_target is not None:
+        vol = realized_vol(close, vol_days)
+        w = w * np.where(np.isnan(vol) | (vol <= 0), 0.0, np.minimum(vol_target / np.where(vol > 0, vol, 1), 1.0))
+    return np.nan_to_num(w)
+
+
+def apply_drawdown_brake(
+    panel: Panel, weights: np.ndarray, start: int, end: int, brake_pct: float, cost: float = DEFAULT_COST
+) -> np.ndarray:
+    """Account-level brake: if the strategy falls `brake_pct` below its high-water mark, go to
+    cash; re-enter only after the underlying signal has gone fully to cash and back in, and
+    restart the high-water mark from there, so the brake never fights a fresh trend."""
+    out = weights.copy()
+    braked = False
+    signal_was_flat = False
+    value, peak = 1.0, 1.0
+    prev_w = np.zeros(weights.shape[1])
+    for t in range(start, end):
+        if t > start:
+            r = np.nan_to_num(panel.close[t] / panel.close[t - 1] - 1)
+            value *= 1 + float(prev_w @ r)
+        peak = max(peak, value)
+        flat = weights[t].sum() == 0
+        if braked:
+            signal_was_flat |= flat
+            if signal_was_flat and not flat:
+                braked, peak = False, value  # fresh entry: reset the high-water mark
+        elif value < peak * (1 - brake_pct):
+            braked, signal_was_flat = True, flat
+        if braked:
+            out[t] = 0.0
+        prev_w = out[t]
+    return out

@@ -66,3 +66,21 @@ def test_max_underwater_days():
     assert max_underwater_days(ts, np.array([1, 2, 1.5, 1.8, 2.1, 2.2])) == 3  # day 1 high, back above on day 4
     assert max_underwater_days(ts, np.array([1, 2, 1, 1, 1, 1])) == 4  # never recovered: until the end
     assert max_underwater_days(ts, np.arange(1, 7, dtype=float)) == 0
+
+
+def test_drawdown_brake_counts_losses_across_trades():
+    from mexcbot.backtest.portfolio import apply_drawdown_brake
+    # Signal is in, out, in again; each stint loses 10%. Combined drop passes 15% in the second stint.
+    close = np.array([[100, 1], [90, 1], [90, 1], [90, 1], [81, 1], [72.9, 1], [65.6, 1]], dtype=float)
+    p = panel(close[:, 0], close[:, 1])
+    w = np.array([[1, 0], [1, 0], [0, 0], [1, 0], [1, 0], [1, 0], [1, 0]], dtype=float)
+    out = apply_drawdown_brake(p, w, 0, len(w), brake_pct=0.15)
+    assert out[3].sum() == 1  # down 10% so far: still trading
+    assert out[4:].sum() == 0  # down 19% at day 4's close: braked, and stays out until the signal resets
+
+
+def test_trend_core_custom_budget():
+    from mexcbot.backtest.portfolio import trend_core
+    up = np.linspace(100, 200, 60)
+    w = trend_core(panel(up, up), sma_in=10, budget=[0.7, 0.3])
+    assert w[-1].tolist() == pytest.approx([0.7, 0.3])
