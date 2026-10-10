@@ -8,6 +8,9 @@ import ccxt.async_support as ccxt
 
 from mexcbot.config import Secrets
 from mexcbot.market import MarketInfo, to_decimal
+from mexcbot.models import Candle
+
+DAY_MS = 24 * 60 * 60 * 1000
 
 
 class MexcClient:
@@ -43,6 +46,13 @@ class MexcClient:
     async def fetch_last_price(self, symbol: str) -> Decimal:
         ticker = await self._ex.fetch_ticker(symbol)
         return to_decimal(ticker["last"])
+
+    async def fetch_daily_candles(self, symbol: str, count: int) -> list[Candle]:
+        """The last `count` completed daily candles (today's unfinished candle is dropped)."""
+        rows = await self._ex.fetch_ohlcv(symbol, "1d", limit=count + 1)
+        now_ms = self._ex.milliseconds()
+        candles = [Candle.from_ccxt(r) for r in rows if r[0] + DAY_MS <= now_ms]
+        return candles[-count:]
 
     async def fetch_balances(self) -> dict[str, Decimal]:
         """Total balance per asset (free + locked in orders), non-zero only."""

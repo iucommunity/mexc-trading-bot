@@ -5,12 +5,36 @@
 # live  = real orders with real funds
 mode: paper
 
-symbols:
-  - BTC/USDT
-  - ETH/USDT
+# Total USDT the bot may use (not necessarily your whole account balance).
+capital_usdt: 1000
+# Kept as untouched USDT - a buffer for re-centring the grid and bad days.
+reserve_pct: 20
+
+# Grid settings shared by all pairs (each pair can override them below).
+grid:
+  spacing_pct: 1.0          # distance between grid levels
+  range:                    # auto range = current price +/- (atr_multiplier x daily ATR)
+    atr_period: 14
+    atr_multiplier: 3.0
+    min_pct: 5              # never narrower than +/-5%
+    max_pct: 25             # never wider than +/-25%
+  stop_loss_pct: 5          # sell everything if price drops 5% below the grid's lower bound
+  trail_up: true            # re-centre the grid when price breaks above the upper bound
+  restart_after_stop_hours: null   # null = stay stopped after a stop-loss until restarted
+
+# Capital is split between pairs by weight.
+pairs:
+  BTC/USDT:
+    weight: 50
+  ETH/USDT:
+    weight: 50
+    # grid:                 # example per-pair override
+    #   spacing_pct: 1.2
 
 # How often to check prices and order status
 poll_interval_sec: 5
+# How often to log a status summary
+status_interval_min: 60
 
 data_dir: data
 log_dir: logs

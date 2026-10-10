@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,13 +17,89 @@ class Mode(str, Enum):
     LIVE = "live"  # real orders with real funds
 
 
+class RangeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    atr_period: int = Field(default=14, ge=2)  # daily candles
+    atr_multiplier: Decimal = Field(default=Decimal(3), gt=0)  # half-width = multiplier x ATR
+    min_pct: Decimal = Field(default=Decimal(5), gt=0)
+    max_pct: Decimal = Field(default=Decimal(25), gt=0, lt=100)
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> RangeSettings:
+        if self.min_pct > self.max_pct:
+            raise ValueError("range.min_pct must be <= range.max_pct")
+        return self
+
+
+class GridSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    spacing_pct: Decimal = Field(default=Decimal(1), gt=0, le=20)
+    range: RangeSettings = Field(default_factory=RangeSettings)
+    # Sell everything if price falls this far below the grid's lower bound.
+    stop_loss_pct: Decimal = Field(default=Decimal(5), gt=0, lt=100)
+    # Rebuild the grid around the new price when price breaks above the upper bound.
+    trail_up: bool = True
+    # After a stop-loss, rebuild automatically after this many hours (null = stay stopped).
+    restart_after_stop_hours: float | None = Field(default=None, gt=0)
+
+
+class PairConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    weight: Decimal = Field(gt=0)
+    grid: dict[str, Any] = Field(default_factory=dict)  # overrides of the global grid settings
+
+
+def _deep_merge(base: dict, overrides: dict) -> dict:
+    merged = dict(base)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 class BotConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     mode: Mode = Mode.PAPER
-    symbols: list[str] = Field(default_factory=lambda: ["BTC/USDT", "ETH/USDT"], min_length=1)
+    # Total USDT the bot may use - not necessarily your whole account balance.
+    capital_usdt: Decimal = Field(gt=0)
+    # Percentage of capital kept as untouched USDT.
+    reserve_pct: Decimal = Field(default=Decimal(20), ge=0, lt=100)
+    grid: GridSettings = Field(default_factory=GridSettings)
+    pairs: dict[str, PairConfig] = Field(min_length=1)
     poll_interval_sec: float = Field(default=5.0, gt=0)
+    status_interval_min: float = Field(default=60.0, gt=0)
     data_dir: Path = Path("data")
     log_dir: Path = Path("logs")
     log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _check_pairs(self) -> BotConfig:
+        for symbol in self.pairs:
+            if not symbol.endswith("/USDT"):
+                raise ValueError(f"{symbol}: only */USDT pairs are supported (capital is in USDT)")
+            self.grid_for(symbol)  # validate per-pair overrides early
+        return self
+
+    @property
+    def symbols(self) -> list[str]:
+        return list(self.pairs)
+
+    def grid_for(self, symbol: str) -> GridSettings:
+        overrides = self.pairs[symbol].grid
+        if not overrides:
+            return self.grid
+        return GridSettings.model_validate(_deep_merge(self.grid.model_dump(), overrides))
+
+    def budget_for(self, symbol: str) -> Decimal:
+        total_weight = sum(p.weight for p in self.pairs.values())
+        tradable = self.capital_usdt * (1 - self.reserve_pct / 100)
+        return tradable * self.pairs[symbol].weight / total_weight
 
 
 class Secrets(BaseSettings):
