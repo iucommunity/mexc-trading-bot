@@ -63,6 +63,15 @@ commands from your chat only:
 Setup: create a bot with @BotFather, put its token in `.env` as `TELEGRAM_BOT_TOKEN`, send
 it `/start`, run `mexcbot telegram-setup` to get your chat id, and add `TELEGRAM_CHAT_ID`.
 
+**Short side** (`short.enabled: true`): while a coin's grid waits in USDT because the price
+is below its 50-day average, the bot moves `short.size` (default half) of that coin's money to
+MEXC futures and holds an isolated 1× short on the coin's USDT perpetual. When the trend turns
+up, on `/pause` or `/stop`, the short is closed and the USDT returns to the grid before it
+restarts. It needs Futures (view + order placing) and Spot Transfer permissions on the API key
+and hedge position mode; `mexcbot futures-selftest` checks access with one unfillable order.
+Backtest 2018–2026 (`research/r8_short_side.py`): +24.2%/yr → +31.1%/yr, positive months
+48% → 59%, worst drop 38% → 36%; shorts lose in bull years with dips (e.g. 2019, 2024).
+
 **Weekly review** (`mexcbot review --send`, scheduled every Monday by
 `scripts\install-review-task.ps1`) sends a Telegram report:
 
