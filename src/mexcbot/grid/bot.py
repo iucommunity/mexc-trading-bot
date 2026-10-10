@@ -139,6 +139,7 @@ class GridBot:
         await self._cancel_all()
         self._retire_engine()
         self.rebuilds += 1
+        self.state = GridState.NEW  # if start() fails, the runner retries it
         await self.start()
 
     async def _maybe_restart(self) -> None:
@@ -148,6 +149,7 @@ class GridBot:
         if self.broker.now_ms() - self.stopped_at_ms >= hours * HOUR_MS:
             self.log.info("cooldown of %sh after stop-loss elapsed - restarting grid", hours)
             self.rebuilds += 1
+            self.state = GridState.NEW
             await self.start()
 
     # ----- helpers ---------------------------------------------------------------------

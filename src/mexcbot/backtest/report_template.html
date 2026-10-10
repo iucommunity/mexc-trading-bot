@@ -1,0 +1,702 @@
+<title>BTC &amp; ETH Grid Backtest</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@600;800&family=Public+Sans:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one 960px research column - verdict, scorecard, charts, tables, then method. */
+:root {
+  --paper: #f3f6f5;
+  --surface: #fcfdfc;
+  --ink: #101614;
+  --ink-2: #47524f;
+  --muted: #74807c;
+  --rule: #dbe2df;
+  --axis: #b9c3bf;
+  --accent: #0b6654;
+  --s-tuned: #2a78d6;
+  --s-default: #eb6834;
+  --s-hold: #9aa29f;
+  --heat-pos: #2a78d6;
+  --heat-neg: #e34948;
+  --heat-mid: #eceeed;
+  --f-display: "Schibsted Grotesk", "Segoe UI", system-ui, sans-serif;
+  --f-body: "Public Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #0d1110;
+    --surface: #151b19;
+    --ink: #e7eeeb;
+    --ink-2: #b2bdb9;
+    --muted: #84908c;
+    --rule: #26302d;
+    --axis: #3a4542;
+    --accent: #5cc7ab;
+    --s-tuned: #3987e5;
+    --s-default: #d95926;
+    --s-hold: #77807d;
+    --heat-pos: #3987e5;
+    --heat-neg: #e66767;
+    --heat-mid: #29302e;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #0d1110;
+  --surface: #151b19;
+  --ink: #e7eeeb;
+  --ink-2: #b2bdb9;
+  --muted: #84908c;
+  --rule: #26302d;
+  --axis: #3a4542;
+  --accent: #5cc7ab;
+  --s-tuned: #3987e5;
+  --s-default: #d95926;
+  --s-hold: #77807d;
+  --heat-pos: #3987e5;
+  --heat-neg: #e66767;
+  --heat-mid: #29302e;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font: 15px/1.6 var(--f-body);
+  padding-inline: 20px;
+  padding-block: 40px 72px;
+}
+main { max-width: 960px; margin-inline: auto; display: grid; gap: 56px; }
+section { display: grid; gap: 14px; min-width: 0; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; color: var(--ink); }
+h1 { font-size: clamp(28px, 4.6vw, 44px); line-height: 1.08; font-weight: 800; letter-spacing: -0.02em; max-width: 22ch; }
+h2 { font-size: 22px; line-height: 1.2; font-weight: 800; letter-spacing: -0.01em; }
+h3 { font-size: 15px; font-weight: 600; margin-top: 10px; }
+p { margin: 0; }
+.eyebrow {
+  font: 600 12px/1.4 var(--f-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent);
+}
+.masthead { display: grid; gap: 16px; }
+.dek { font-size: 18px; line-height: 1.5; color: var(--ink-2); max-width: 62ch; }
+.note { color: var(--ink-2); max-width: 68ch; }
+.facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px 24px;
+  margin: 8px 0 0; padding-top: 16px; border-top: 1px solid var(--rule);
+}
+.facts div { display: grid; gap: 2px; }
+.facts dt { font: 600 11px/1.4 var(--f-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 9px 12px; text-align: right; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; padding-left: 0; }
+thead th { font: 600 11px/1.3 var(--f-mono); letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); vertical-align: bottom; }
+tbody th { font-weight: 600; }
+tr.group th { padding-top: 20px; font-family: var(--f-display); font-size: 15px; color: var(--ink); }
+td.em { font-weight: 600; }
+.key { display: inline-flex; align-items: center; gap: 10px; }
+.key i { width: 16px; height: 2px; border-radius: 1px; display: inline-block; flex: none; }
+.dim { color: var(--muted); }
+
+.card { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 18px 10px; display: grid; gap: 10px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 13px; color: var(--ink-2); }
+.chart { position: relative; min-width: 0; }
+.chart svg { display: block; width: 100%; overflow: visible; }
+.chart svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
+.chart text { font: 11px var(--f-body); fill: var(--muted); font-variant-numeric: tabular-nums; }
+.chart text.end { fill: var(--ink-2); font-weight: 600; }
+
+.tip {
+  position: fixed; z-index: 10; pointer-events: none; min-width: 170px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14); padding: 9px 12px; font-size: 13px; display: grid; gap: 4px;
+}
+.tip .t-head { color: var(--muted); font-size: 12px; }
+.tip .t-row { display: flex; align-items: center; gap: 8px; }
+.tip .t-row i { width: 12px; height: 2px; border-radius: 1px; flex: none; }
+.tip .t-row b { font-variant-numeric: tabular-nums; min-width: 64px; }
+.tip .t-row span { color: var(--ink-2); }
+
+.seg { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; justify-self: start; }
+.seg button {
+  font: 600 13px var(--f-body); color: var(--ink-2); background: none; border: 0; border-radius: 6px;
+  padding: 6px 12px; cursor: pointer;
+}
+.seg button[aria-checked="true"] { background: var(--accent); color: var(--surface); }
+.seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.heat { display: grid; gap: 2px; min-width: 620px; font-variant-numeric: tabular-nums; }
+.heat .row { display: grid; grid-template-columns: 52px repeat(12, 1fr); gap: 2px; }
+.heat .lab { font: 600 11px/30px var(--f-mono); color: var(--muted); text-align: center; }
+.heat .lab.y { text-align: left; }
+.heat .cell { height: 34px; border-radius: 4px; display: grid; place-items: center; font-size: 12px; font-weight: 600; cursor: default; }
+.heat .cell.empty { background: transparent; }
+.heat .cell:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.scale { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.scale .bar { height: 8px; width: 180px; border-radius: 4px; }
+
+.landscape { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 28px; }
+.land { display: grid; gap: 8px; }
+.land h3 { margin: 0; }
+.land .grid { display: grid; grid-template-columns: 64px repeat(var(--cols), 1fr); gap: 2px; font-variant-numeric: tabular-nums; }
+.land .lab { font: 600 11px/1.3 var(--f-mono); color: var(--muted); display: grid; place-items: center; padding: 4px 0; }
+.land .lab.r { place-items: center start; }
+.land .cell { height: 40px; border-radius: 4px; display: grid; place-items: center; font-size: 12px; font-weight: 600; }
+.land .cell.default { box-shadow: inset 0 0 0 2px var(--ink); }
+.land .axis-note { font-size: 12px; color: var(--muted); }
+
+pre.yaml {
+  margin: 0; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px;
+  padding: 18px 20px; font: 13px/1.65 var(--f-mono); overflow-x: auto; color: var(--ink);
+}
+pre.yaml .k { color: var(--accent); }
+pre.yaml .c { color: var(--muted); }
+
+.method { margin: 0; padding-left: 20px; display: grid; gap: 8px; color: var(--ink-2); max-width: 72ch; }
+.method b { color: var(--ink); font-weight: 600; }
+details summary { cursor: pointer; color: var(--ink-2); font-size: 14px; }
+details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+details[open] summary { margin-bottom: 10px; }
+footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule); padding-top: 16px; }
+
+@media (max-width: 520px) {
+  body { font-size: 14px; padding-block: 28px 56px; }
+  main { gap: 44px; }
+  .card { padding: 14px 12px 8px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<main>
+  <header class="masthead">
+    <p class="eyebrow">MEXC spot &middot; grid strategy &middot; walk-forward backtest</p>
+    <h1 id="headline">Grid bot backtest</h1>
+    <p class="dek" id="dek"></p>
+    <dl class="facts" id="facts"></dl>
+  </header>
+
+  <section>
+    <h2>Out-of-sample scorecard</h2>
+    <p class="note" id="score-note"></p>
+    <div class="table-wrap"><table id="scorecard"></table></div>
+  </section>
+
+  <section>
+    <h2>Portfolio value</h2>
+    <div class="card">
+      <div class="legend" id="eq-legend"></div>
+      <div class="chart" id="eq-chart"></div>
+    </div>
+    <h3>Drop from previous peak</h3>
+    <div class="card">
+      <div class="chart" id="dd-chart"></div>
+    </div>
+    <details>
+      <summary>Month-end values as a table</summary>
+      <div class="table-wrap"><table id="eq-table"></table></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>By pair</h2>
+    <p class="note">Each pair runs its own grid on its own budget. Buy &amp; hold puts the same budget into the coin on day one of each test period.</p>
+    <div class="table-wrap"><table id="pairs"></table></div>
+  </section>
+
+  <section>
+    <h2>Monthly returns</h2>
+    <div class="seg" role="radiogroup" aria-label="Strategy" id="month-seg"></div>
+    <div class="table-wrap"><div class="heat" id="month-heat"></div></div>
+    <div class="scale" id="month-scale"></div>
+  </section>
+
+  <section>
+    <h2>Settings chosen in each fold</h2>
+    <p class="note">Each row is tuned on the training year, then traded blind on the next six months. Settings that jump around from fold to fold, or a test result far below the training result, are signs the tuning is fitting noise.</p>
+    <div class="table-wrap"><table id="folds"></table></div>
+  </section>
+
+  <section>
+    <h2>Parameter landscape</h2>
+    <p class="note" id="land-note"></p>
+    <div class="landscape" id="landscape"></div>
+  </section>
+
+  <section>
+    <h2>Settings to deploy</h2>
+    <p class="note" id="yaml-note"></p>
+    <pre class="yaml" id="yaml"></pre>
+  </section>
+
+  <section>
+    <h2>Method and assumptions</h2>
+    <ul class="method" id="method"></ul>
+  </section>
+
+  <footer id="footer"></footer>
+</main>
+<div class="tip" id="tip" role="status" hidden></div>
+
+<script type="application/json" id="bt-data">__DATA__</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById("bt-data").textContent);
+  const STRATS = [
+    { key: "tuned", name: "Walk-forward tuned", color: "--s-tuned" },
+    { key: "defaults", name: "Current defaults", color: "--s-default" },
+    { key: "buy_hold", name: "Buy & hold", color: "--s-hold" },
+  ];
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const $ = (id) => document.getElementById(id);
+  const tok = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const minus = "−";
+  const pct = (v, d = 1) => (v >= 0 ? "+" : minus) + Math.abs(v * 100).toFixed(d) + "%";
+  const pctAbs = (v, d = 1) => (v * 100).toFixed(d) + "%";
+  const ratio = (v) => (v >= 1e8 ? "∞" : (v < 0 ? minus : "") + Math.abs(v).toFixed(2));
+  const usd = (v) => "$" + Math.round(v).toLocaleString("en-US");
+  const monthName = (ms) => new Date(ms).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+  const ymLabel = (ym) => { const [y, m] = ym.split("-"); return MONTHS[+m - 1] + " " + y; };
+  const el = (tag, attrs = {}, text) => {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+  const keyEl = (color, label) => {
+    const s = el("span", { class: "key" });
+    const i = el("i"); i.style.background = `var(${color})`;
+    s.append(i, document.createTextNode(label));
+    return s;
+  };
+
+  const P = D.portfolio;
+  const symbols = Object.keys(D.oos);
+  const oosMonths = P.tuned.monthly.length;
+  const capital = Object.values(D.budgets).reduce((a, b) => a + b, 0) + D.reserve;
+
+  // ----- header ----------------------------------------------------------------------
+  const t = P.tuned.metrics, h = P.buy_hold.metrics, d = P.defaults.metrics;
+  $("headline").textContent =
+    `Tuned grid ${pct(t.total_return)}, buy & hold ${pct(h.total_return)} over ${oosMonths} unseen months`;
+  $("dek").textContent =
+    `The worst drop from a previous high was ${pctAbs(t.max_drawdown)} for the tuned bot, ` +
+    `${pctAbs(d.max_drawdown)} with the current default settings, and ${pctAbs(h.max_drawdown)} for simply holding the coins.`;
+  const firstTest = D.folds.find((f) => f.test).test.replace("test ", "");
+  const lastTest = [...D.folds].reverse().find((f) => f.test).test.replace("test ", "");
+  const facts = [
+    ["Data", `${ymLabel(D.months[0])} to ${ymLabel(D.months[D.months.length - 1])}, 1-minute candles`],
+    ["Out-of-sample", `${ymLabel(firstTest.split("..")[0])} to ${ymLabel(lastTest.split("..")[1])}`],
+    ["Capital", `${usd(capital)} incl. ${usd(D.reserve)} reserve`],
+    ["Settings tested", `${D.combos} per pair per window`],
+  ];
+  for (const [k, v] of facts) {
+    const w = el("div"); w.append(el("dt", {}, k), el("dd", {}, v)); $("facts").append(w);
+  }
+
+  // ----- scorecard -------------------------------------------------------------------
+  $("score-note").textContent =
+    "Every six-month test period traded with settings picked only from the twelve months before it. " +
+    `The test periods are chained together, and the totals include the ${usd(D.reserve)} USDT reserve that is never traded.`;
+  const metricCols = [
+    ["Total return", (m) => pct(m.total_return)],
+    ["Per year", (m) => pct(m.cagr)],
+    ["Worst drawdown", (m) => pctAbs(m.max_drawdown)],
+    ["Return ÷ drawdown", (m) => ratio(m.calmar)],
+    ["Sharpe", (m) => ratio(m.sharpe)],
+  ];
+  function metricTable(table, groups) {
+    const thead = el("thead"), hr = el("tr");
+    hr.append(el("th", {}, "Strategy"));
+    for (const [label] of metricCols) hr.append(el("th", { scope: "col" }, label));
+    thead.append(hr);
+    const tbody = el("tbody");
+    for (const g of groups) {
+      if (g.title) {
+        const gr = el("tr", { class: "group" });
+        gr.append(el("th", { colspan: String(metricCols.length + 1) }, g.title));
+        tbody.append(gr);
+      }
+      for (const s of STRATS) {
+        const m = g.data[s.key].metrics, tr = el("tr");
+        const th = el("th", { scope: "row" }); th.append(keyEl(s.color, s.name)); tr.append(th);
+        metricCols.forEach(([, f], i) => tr.append(el("td", i === 3 ? { class: "em" } : {}, f(m))));
+        tbody.append(tr);
+      }
+    }
+    table.replaceChildren(thead, tbody);
+  }
+  metricTable($("scorecard"), [{ data: P }]);
+  metricTable($("pairs"), symbols.map((s) => ({ title: s, data: D.oos[s] })));
+
+  // ----- line charts -----------------------------------------------------------------
+  const tip = $("tip");
+  function showTip(x, y, head, rows) {
+    const head_ = el("div", { class: "t-head" }, head);
+    const items = rows.map(([color, value, name]) => {
+      const r = el("div", { class: "t-row" });
+      const i = el("i"); i.style.background = `var(${color})`;
+      r.append(i, el("b", {}, value), el("span", {}, name));
+      return r;
+    });
+    tip.replaceChildren(head_, ...items);
+    tip.hidden = false;
+    const w = tip.offsetWidth, hgt = tip.offsetHeight;
+    const left = x + 16 + w > window.innerWidth - 8 ? x - w - 16 : x + 16;
+    tip.style.left = Math.max(8, left) + "px";
+    tip.style.top = Math.max(8, Math.min(y - hgt / 2, window.innerHeight - hgt - 8)) + "px";
+  }
+  const hideTip = () => { tip.hidden = true; };
+
+  function niceTicks(min, max, count) {
+    const span = max - min || Math.abs(max) || 1;
+    const raw = span / count, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((s) => s * mag).find((s) => span / s <= count) || 10 * mag;
+    const lo = Math.floor(min / step) * step, hi = Math.ceil(max / step) * step;
+    const ticks = [];
+    for (let v = lo; v <= hi + step / 2; v += step) ticks.push(+v.toFixed(10));
+    return { lo, hi, ticks };
+  }
+
+  function lineChart(host, { xs, series, fmt, tickFmt, height, top0 }) {
+    const svgNS = "http://www.w3.org/2000/svg";
+    let idx = xs.length - 1;
+    function render() {
+      const W = host.clientWidth;
+      if (!W) return;
+      const ends = series.map((s) => s.ys[s.ys.length - 1]);
+      let lo = Math.min(...series.flatMap((s) => s.ys)), hi = Math.max(...series.flatMap((s) => s.ys));
+      if (top0) hi = 0;
+      const nt = niceTicks(lo, hi, W < 480 ? 4 : 5);
+      const H = height, m = { l: 58, t: 10, b: 28, r: 16 };
+      const y = (v) => m.t + (nt.hi - v) / (nt.hi - nt.lo) * (H - m.t - m.b);
+      // Direct end labels only when they don't collide; otherwise legend + tooltip carry identity.
+      const endYs = ends.map(y).sort((a, b) => a - b);
+      const labels = W >= 560 && endYs.every((v, i) => i === 0 || v - endYs[i - 1] >= 14);
+      m.r = labels ? 76 : 16;
+      const x0 = xs[0], x1 = xs[xs.length - 1];
+      const x = (v) => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      svg.setAttribute("height", H);
+      svg.setAttribute("tabindex", "0");
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", host.dataset.label || "chart");
+      let g = "";
+      for (const v of nt.ticks) {
+        const yy = y(v).toFixed(1);
+        g += `<line x1="${m.l}" x2="${W - m.r}" y1="${yy}" y2="${yy}" style="stroke:var(${v === 0 ? "--axis" : "--rule"})" stroke-width="1"/>`;
+        g += `<text x="${m.l - 8}" y="${yy}" dy="0.32em" text-anchor="end">${tickFmt(v)}</text>`;
+      }
+      // x ticks on month starts, spaced so labels don't touch
+      const spanMonths = (x1 - x0) / 2.63e9;
+      const every = [1, 2, 3, 6, 12].find((k) => (W - m.l - m.r) / (spanMonths / k) >= 78) || 12;
+      const start = new Date(x0); let mo = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + (start.getUTCDate() > 1 ? 1 : 0), 1));
+      while (mo.getTime() <= x1) {
+        if (mo.getUTCMonth() % every === 0 || every === 1) {
+          const xx = x(mo.getTime()).toFixed(1);
+          g += `<line x1="${xx}" x2="${xx}" y1="${H - m.b}" y2="${H - m.b + 4}" style="stroke:var(--axis)"/>`;
+          g += `<text x="${xx}" y="${H - 8}" text-anchor="middle">${MONTHS[mo.getUTCMonth()]} ${String(mo.getUTCFullYear()).slice(2)}</text>`;
+        }
+        mo = new Date(Date.UTC(mo.getUTCFullYear(), mo.getUTCMonth() + 1, 1));
+      }
+      g += `<line x1="${m.l}" x2="${W - m.r}" y1="${H - m.b}" y2="${H - m.b}" style="stroke:var(--axis)"/>`;
+      // series: draw the reference series first so the bot lines sit on top
+      for (const s of [...series].reverse()) {
+        let dPath = "";
+        s.ys.forEach((v, i) => { dPath += (i ? "L" : "M") + x(xs[i]).toFixed(1) + "," + y(v).toFixed(1); });
+        g += `<path d="${dPath}" fill="none" style="stroke:var(${s.color})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+      }
+      for (const s of series) {
+        const ex = x(x1), ey = y(s.ys[s.ys.length - 1]);
+        g += `<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="4" style="fill:var(${s.color});stroke:var(--surface)" stroke-width="2"/>`;
+        if (labels) g += `<text class="end" x="${(ex + 10).toFixed(1)}" y="${ey.toFixed(1)}" dy="0.32em">${fmt(s.ys[s.ys.length - 1])}</text>`;
+      }
+      g += `<g class="hover" visibility="hidden"><line y1="${m.t}" y2="${H - m.b}" style="stroke:var(--ink-2)" stroke-width="1"/>` +
+        series.map((s) => `<circle r="4" style="fill:var(${s.color});stroke:var(--surface)" stroke-width="2"/>`).join("") + "</g>";
+      g += `<rect x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${H - m.t - m.b}" fill="transparent"/>`;
+      svg.innerHTML = g;
+      host.replaceChildren(svg);
+
+      const hover = svg.querySelector(".hover"), hl = hover.querySelector("line"), dots = hover.querySelectorAll("circle");
+      function show(i, clientX, clientY) {
+        idx = Math.max(0, Math.min(xs.length - 1, i));
+        const xx = x(xs[idx]);
+        hl.setAttribute("x1", xx); hl.setAttribute("x2", xx);
+        series.forEach((s, k) => { dots[k].setAttribute("cx", xx); dots[k].setAttribute("cy", y(s.ys[idx])); });
+        hover.setAttribute("visibility", "visible");
+        const rect = svg.getBoundingClientRect();
+        const px = clientX ?? rect.left + xx * rect.width / W;
+        const py = clientY ?? rect.top + rect.height / 2;
+        const date = new Date(xs[idx]).toLocaleDateString("en-US", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+        showTip(px, py, date, series.map((s) => [s.color, fmt(s.ys[idx]), s.name]));
+      }
+      function nearest(clientX) {
+        const rect = svg.getBoundingClientRect();
+        const vx = (clientX - rect.left) * W / rect.width;
+        const target = x0 + (vx - m.l) / (W - m.l - m.r) * (x1 - x0);
+        let a = 0, b = xs.length - 1;
+        while (b - a > 1) { const c = (a + b) >> 1; if (xs[c] < target) a = c; else b = c; }
+        return Math.abs(xs[a] - target) < Math.abs(xs[b] - target) ? a : b;
+      }
+      svg.addEventListener("pointermove", (e) => show(nearest(e.clientX), e.clientX, e.clientY));
+      svg.addEventListener("pointerleave", () => { hover.setAttribute("visibility", "hidden"); hideTip(); });
+      svg.addEventListener("focus", () => show(idx));
+      svg.addEventListener("blur", () => { hover.setAttribute("visibility", "hidden"); hideTip(); });
+      svg.addEventListener("keydown", (e) => {
+        const step = e.shiftKey ? 30 : 1;
+        if (e.key === "ArrowLeft") { show(idx - step); e.preventDefault(); }
+        if (e.key === "ArrowRight") { show(idx + step); e.preventDefault(); }
+        if (e.key === "Escape") { hover.setAttribute("visibility", "hidden"); hideTip(); }
+      });
+    }
+    new ResizeObserver(render).observe(host);
+    render();
+  }
+
+  const xs = P.tuned.ts;
+  for (const s of STRATS) $("eq-legend").append(keyEl(s.color, s.name));
+  $("eq-chart").dataset.label = "Portfolio value over the out-of-sample period";
+  lineChart($("eq-chart"), {
+    xs, height: 300, fmt: usd, tickFmt: (v) => "$" + v.toLocaleString("en-US"),
+    series: STRATS.map((s) => ({ ...s, ys: P[s.key].equity })),
+  });
+  const drawdown = (eq) => { let peak = -Infinity; return eq.map((v) => { peak = Math.max(peak, v); return v / peak - 1; }); };
+  $("dd-chart").dataset.label = "Drawdown from previous peak";
+  lineChart($("dd-chart"), {
+    xs, height: 220, top0: true, fmt: (v) => pctAbs(-v), tickFmt: (v) => (v === 0 ? "0%" : minus + Math.abs(v * 100).toFixed(0) + "%"),
+    series: STRATS.map((s) => ({ ...s, ys: drawdown(P[s.key].equity) })),
+  });
+
+  // month-end table view of the equity chart
+  (() => {
+    const thead = el("thead"), hr = el("tr");
+    hr.append(el("th", {}, "Month end"));
+    for (const s of STRATS) { const th = el("th"); th.append(keyEl(s.color, s.name)); hr.append(th); }
+    thead.append(hr);
+    const tbody = el("tbody");
+    const ends = new Map();
+    xs.forEach((ts, i) => ends.set(new Date(ts).toISOString().slice(0, 7), i));
+    for (const [ym, i] of ends) {
+      const tr = el("tr");
+      tr.append(el("th", { scope: "row" }, ymLabel(ym)));
+      for (const s of STRATS) tr.append(el("td", {}, usd(P[s.key].equity[i])));
+      tbody.append(tr);
+    }
+    $("eq-table").replaceChildren(thead, tbody);
+  })();
+
+  // ----- diverging colour helpers ------------------------------------------------------
+  const hexRgb = (h) => { h = h.replace("#", ""); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); };
+  function diverge(v, cap) {
+    const mid = hexRgb(tok("--heat-mid")), pole = hexRgb(tok(v >= 0 ? "--heat-pos" : "--heat-neg"));
+    const tt = Math.min(1, Math.abs(v) / cap);
+    const c = mid.map((m, i) => Math.round(m + (pole[i] - m) * tt));
+    const lum = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
+    return { bg: `rgb(${c.join(",")})`, fg: lum > 0.55 ? "#101614" : "#ffffff" };
+  }
+  function scaleBar(host, cap, fmtCap) {
+    const neg = tok("--heat-neg"), mid = tok("--heat-mid"), pos = tok("--heat-pos");
+    const bar = el("span", { class: "bar" });
+    bar.style.background = `linear-gradient(90deg, ${neg}, ${mid}, ${pos})`;
+    host.replaceChildren(el("span", {}, fmtCap(-cap)), bar, el("span", {}, fmtCap(cap)));
+  }
+
+  // ----- monthly heatmap ---------------------------------------------------------------
+  let monthKey = "tuned";
+  function renderMonths() {
+    const rows = P[monthKey].monthly;
+    const cap = Math.max(0.05, ...STRATS.flatMap((s) => P[s.key].monthly.map(([, r]) => Math.abs(r))).map((v) => Math.min(v, 0.2)));
+    const byYear = new Map();
+    for (const [ym, r] of rows) {
+      const [y, mo] = ym.split("-");
+      if (!byYear.has(y)) byYear.set(y, new Array(12).fill(null));
+      byYear.get(y)[+mo - 1] = r;
+    }
+    const heat = $("month-heat");
+    const head = el("div", { class: "row" });
+    head.append(el("span", { class: "lab y" }, ""));
+    for (const mname of MONTHS) head.append(el("span", { class: "lab" }, mname));
+    const out = [head];
+    for (const [y, vals] of byYear) {
+      const row = el("div", { class: "row" });
+      row.append(el("span", { class: "lab y" }, y));
+      vals.forEach((v, i) => {
+        if (v === null) { row.append(el("span", { class: "cell empty" })); return; }
+        const c = diverge(v, cap);
+        const cell = el("span", { class: "cell", tabindex: "0", "aria-label": `${MONTHS[i]} ${y}: ${pct(v)}` }, pct(v, 1));
+        cell.style.background = c.bg; cell.style.color = c.fg;
+        const tipFor = (e) => {
+          const r = cell.getBoundingClientRect();
+          const s = STRATS.find((q) => q.key === monthKey);
+          showTip(e?.clientX ?? r.right, e?.clientY ?? r.top + r.height / 2, `${MONTHS[i]} ${y}`, [[s.color, pct(v, 2), s.name]]);
+        };
+        cell.addEventListener("pointermove", tipFor);
+        cell.addEventListener("pointerleave", hideTip);
+        cell.addEventListener("focus", () => tipFor());
+        cell.addEventListener("blur", hideTip);
+        row.append(cell);
+      });
+      out.push(row);
+    }
+    heat.replaceChildren(...out);
+    scaleBar($("month-scale"), cap, (v) => pct(v, 0));
+  }
+  for (const s of STRATS) {
+    const b = el("button", { type: "button", role: "radio", "aria-checked": String(s.key === monthKey) }, s.name);
+    b.addEventListener("click", () => {
+      monthKey = s.key;
+      $("month-seg").querySelectorAll("button").forEach((x) => x.setAttribute("aria-checked", String(x === b)));
+      renderMonths();
+    });
+    $("month-seg").append(b);
+  }
+
+  // ----- folds table -----------------------------------------------------------------
+  const restartLabel = (h) => (h === null || h === undefined ? "stay stopped" : h >= 48 ? `${h / 24} days` : `${h} h`);
+  (() => {
+    const cols = ["Pair", "Traded blind", "Spacing", "Range", "Stop-loss", "Restart", "Train ratio", "Test return", "Test drawdown", "Round trips", "Stop-losses"];
+    const thead = el("thead"), hr = el("tr");
+    cols.forEach((c) => hr.append(el("th", { scope: "col" }, c)));
+    thead.append(hr);
+    const tbody = el("tbody");
+    for (const s of symbols) {
+      for (const f of D.folds.filter((q) => q.symbol === s)) {
+        const tr = el("tr"), p = f.params, tm = f.test_metrics;
+        const period = f.test ? f.test.replace("test ", "").split("..").map(ymLabel).join(" – ") : "deploy next";
+        tr.append(
+          el("th", { scope: "row" }, s), el("td", {}, period),
+          el("td", {}, p.spacing_pct.toFixed(2) + "%"), el("td", {}, "±" + p.atr_multiplier + "× ATR"),
+          el("td", {}, p.stop_loss_pct + "%"), el("td", {}, restartLabel(p.restart_after_stop_hours)),
+          el("td", {}, ratio(f.train_metrics.calmar)),
+          el("td", { class: "em" }, tm ? pct(tm.total_return) : "—"),
+          el("td", {}, tm ? pctAbs(tm.max_drawdown) : "—"),
+          el("td", {}, f.test_round_trips != null ? f.test_round_trips.toLocaleString("en-US") : "—"),
+          el("td", {}, f.test_stop_losses != null ? String(f.test_stop_losses) : "—"),
+        );
+        if (!f.test) tr.classList.add("dim");
+        tbody.append(tr);
+      }
+    }
+    $("folds").replaceChildren(thead, tbody);
+  })();
+
+  // ----- parameter landscape ---------------------------------------------------------
+  const spacings = D.grid.spacing_pct, mults = D.grid.atr_multiplier;
+  const scoreKey = (m) => [m.cagr > 0 ? 1 : 0, m.cagr > 0 ? m.calmar : m.cagr];
+  const better = (a, b) => { const ka = scoreKey(a), kb = scoreKey(b); return ka[0] !== kb[0] ? ka[0] > kb[0] : ka[1] > kb[1]; };
+  $("land-note").textContent =
+    `Whole ${D.months.length}-month period, so these are in-sample numbers. Each cell shows the best return-to-drawdown ratio ` +
+    "across the stop-loss and restart choices for that spacing and range width. A broad area of strong cells is more " +
+    "trustworthy than one bright cell. The outlined cell is the current default.";
+  function renderLandscape() {
+    const host = $("landscape");
+    const blocks = symbols.map((s) => {
+      const best = new Map();
+      for (const row of D.full_sweep[s]) {
+        const k = row.params.spacing_pct + "|" + row.params.atr_multiplier;
+        if (!best.has(k) || better(row.metrics, best.get(k).metrics)) best.set(k, row);
+      }
+      const vals = [...best.values()].map((r) => Math.min(Math.abs(r.metrics.calmar), 3));
+      const cap = Math.max(0.5, ...vals);
+      const wrap = el("div", { class: "land" });
+      wrap.append(el("h3", {}, s));
+      const grid = el("div", { class: "grid" }); grid.style.setProperty("--cols", spacings.length);
+      grid.append(el("span", { class: "lab r" }, "range ↓"));
+      for (const sp of spacings) grid.append(el("span", { class: "lab" }, sp + "%"));
+      const def = D.defaults && D.defaults[s];
+      for (const mu of mults) {
+        grid.append(el("span", { class: "lab r" }, "±" + mu + "×"));
+        for (const sp of spacings) {
+          const r = best.get(sp + "|" + mu);
+          if (!r) { grid.append(el("span", { class: "cell empty" })); continue; }
+          const m = r.metrics, c = diverge(m.calmar, cap);
+          const cell = el("span", {
+            class: "cell" + (def && def.spacing_pct === sp && def.atr_multiplier === mu ? " default" : ""),
+            tabindex: "0", "aria-label": `${s} spacing ${sp}%, range ${mu}x ATR: ratio ${ratio(m.calmar)}`,
+          }, ratio(m.calmar));
+          cell.style.background = c.bg; cell.style.color = c.fg;
+          const tipFor = (e) => {
+            const rc = cell.getBoundingClientRect();
+            showTip(e?.clientX ?? rc.right, e?.clientY ?? rc.top + rc.height / 2,
+              `${s} · ${sp}% spacing · ±${mu}× ATR`, [
+                ["--s-tuned", ratio(m.calmar), "return ÷ drawdown"],
+                ["--s-tuned", pct(m.cagr), "per year"],
+                ["--s-tuned", pctAbs(m.max_drawdown), "worst drawdown"],
+                ["--s-tuned", r.params.stop_loss_pct + "%", "stop-loss"],
+                ["--s-tuned", restartLabel(r.params.restart_after_stop_hours), "restart"],
+              ]);
+          };
+          cell.addEventListener("pointermove", tipFor);
+          cell.addEventListener("pointerleave", hideTip);
+          cell.addEventListener("focus", () => tipFor());
+          cell.addEventListener("blur", hideTip);
+          grid.append(cell);
+        }
+      }
+      wrap.append(grid, el("p", { class: "axis-note" }, "Columns: grid spacing. Rows: range half-width in multiples of daily ATR."));
+      return wrap;
+    });
+    host.replaceChildren(...blocks);
+  }
+
+  // ----- recommended YAML ------------------------------------------------------------
+  (() => {
+    const finalWin = D.folds.find((f) => !f.test).train.replace("final ", "").split("..").map(ymLabel).join(" – ");
+    const tm = P.tuned.metrics, dm = P.defaults.metrics;
+    $("yaml-note").textContent = better(tm, dm)
+      ? `Tuning beat the current defaults out of sample (return ÷ drawdown ${ratio(tm.calmar)} vs ${ratio(dm.calmar)}). ` +
+        `These settings were picked on the most recent twelve months (${finalWin}) with the same ranking and go under each pair in config.yaml.`
+      : `Out of sample, the tuned settings did worse than the current defaults (return ÷ drawdown ${ratio(tm.calmar)} vs ${ratio(dm.calmar)}), ` +
+        `so keep the defaults. For reference, this is what the most recent twelve months (${finalWin}) would pick.`;
+    const pre = $("yaml");
+    const line = (indent, key, value, comment) => {
+      pre.append(document.createTextNode(" ".repeat(indent)));
+      pre.append(el("span", { class: "k" }, key + ":"));
+      if (value !== undefined) pre.append(document.createTextNode(" " + value));
+      if (comment) pre.append(el("span", { class: "c" }, "  # " + comment));
+      pre.append(document.createTextNode("\n"));
+    };
+    const total = Object.values(D.budgets).reduce((a, b) => a + b, 0);
+    line(0, "pairs");
+    for (const s of symbols) {
+      const p = D.recommended[s];
+      line(2, s);
+      line(4, "weight", Math.round(D.budgets[s] / total * 100));
+      line(4, "grid");
+      line(6, "spacing_pct", p.spacing_pct);
+      line(6, "range");
+      line(8, "atr_multiplier", p.atr_multiplier);
+      line(6, "stop_loss_pct", p.stop_loss_pct);
+      line(6, "restart_after_stop_hours", p.restart_after_stop_hours ?? "null",
+        p.restart_after_stop_hours == null ? "stay stopped until restarted" : null);
+    }
+  })();
+
+  // ----- method ----------------------------------------------------------------------
+  (() => {
+    const a = D.assumptions || {};
+    const items = [
+      ["Prices.", " One-minute candles from Binance's public archive, used because MEXC keeps only about 30 days of one-minute history. " +
+        Object.entries(D.parity).map(([s, p]) => `${s} matched MEXC to a median ${p.median_diff_pct.toFixed(3)}% over ${p.matched_minutes.toLocaleString("en-US")} minutes`).join("; ") + "."],
+      ["Fills.", " A resting limit order fills only when a candle trades through its price, not when it merely touches it. Orders placed during a candle can fill from the next candle on."],
+      ["Costs.", ` Maker fee ${((a.maker_fee ?? 0) * 100).toFixed(2)}%, taker fee ${((a.taker_fee ?? 0.0005) * 100).toFixed(2)}%, and ${((a.slippage ?? 0.0005) * 100).toFixed(2)}% slippage on market orders (buying the starting coins, stop-loss sells).`],
+      ["Stops and re-centring.", " Checked on each one-minute close, so a fast crash can sell below the stop price."],
+      ["Walk-forward.", ` ${D.combos} settings per pair, trained on 12 months and tested on the next 6, stepping 6 months at a time. Ranking puts profitable runs first, then sorts by yearly return divided by worst drawdown.`],
+      ["Not modelled.", " Queue position, partial fills, exchange outages, API errors and future fee changes. Past prices do not predict future ones."],
+    ];
+    for (const [b, rest] of items) { const li = el("li"); li.append(el("b", {}, b), document.createTextNode(rest)); $("method").append(li); }
+    $("footer").textContent = `Generated by mexcbot backtest${D.generated ? " on " + D.generated : ""}.`;
+  })();
+
+  // ----- theme changes recolour the computed heatmaps ---------------------------------
+  const recolour = () => { renderMonths(); renderLandscape(); };
+  recolour();
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", recolour);
+  new MutationObserver(recolour).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+})();
+</script>

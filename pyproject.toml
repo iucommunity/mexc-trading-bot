@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "ccxt>=4.5",
+    "numpy>=2.0",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
     "pyyaml>=6.0",
@@ -26,6 +27,9 @@ mexcbot = "mexcbot.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+mexcbot = ["backtest/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

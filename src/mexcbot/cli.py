@@ -84,13 +84,135 @@ async def cmd_run(config_path: str) -> int:
     return 0
 
 
+def cmd_download_data(config_path: str, months: int) -> int:
+    from mexcbot.backtest.data import download_history, last_complete_months
+
+    config = load_config(config_path)
+    setup_logging(config.log_dir, config.log_level)
+    month_list = last_complete_months(months)
+    log.info("downloading %s..%s 1m candles for %s", month_list[0], month_list[-1], config.symbols)
+    download_history(config.symbols, month_list, config.data_dir)
+    log.info("done - cached under %s", config.data_dir / "history")
+    return 0
+
+
+def cmd_backtest(config_path: str, months: int, out_dir: str, workers: int | None) -> int:
+    """Walk-forward backtest of the grid on the configured pairs; writes JSON + HTML report."""
+    import time
+    from datetime import date
+    from pathlib import Path
+
+    import ccxt as ccxt_sync
+
+    from mexcbot.backtest.data import (
+        compare_with_mexc, download_history, fetch_mexc_minutes, last_complete_months, load_history,
+    )
+    from mexcbot.backtest.report import write_report
+    from mexcbot.backtest.results import save_json, to_json
+    from mexcbot.backtest.walkforward import walk_forward
+    from mexcbot.broker.paper import PaperExchange
+    from mexcbot.market import MarketInfo
+
+    config = load_config(config_path)
+    setup_logging(config.log_dir, config.log_level)
+    month_list = last_complete_months(months)
+    download_history(config.symbols, month_list, config.data_dir)
+
+    mexc = ccxt_sync.mexc()
+    mexc.load_markets()
+    markets = {s: MarketInfo.from_ccxt(mexc.market(s)) for s in config.symbols}
+    parity = {
+        s: compare_with_mexc(load_history(s, month_list[-1:], config.data_dir), fetch_mexc_minutes(s, 25))
+        for s in config.symbols
+    }
+    for s, p in parity.items():
+        log.info("%s archive vs MEXC: %s", s, {k: round(v, 5) for k, v in p.items()})
+
+    budgets = {s: float(config.budget_for(s)) for s in config.symbols}
+    started = time.monotonic()
+    shown = [-10]
+
+    def progress(n: int, total: int) -> None:
+        pct = n * 100 // total
+        if pct >= shown[0] + 10 or n == total:
+            shown[0] = pct
+            log.info("backtest %d/%d runs (%d%%), %.0fs", n, total, pct, time.monotonic() - started)
+
+    results = walk_forward(
+        config.symbols, markets, {s: config.grid_for(s) for s in config.symbols}, budgets,
+        month_list, config.data_dir, workers=workers, progress=progress,
+    )
+    first = markets[config.symbols[0]]
+    extra = {
+        "generated": date.today().isoformat(),
+        "defaults": {
+            s: {
+                "spacing_pct": float(g.spacing_pct), "atr_multiplier": float(g.range.atr_multiplier),
+                "stop_loss_pct": float(g.stop_loss_pct), "restart_after_stop_hours": g.restart_after_stop_hours,
+            }
+            for s, g in ((s, config.grid_for(s)) for s in config.symbols)
+        },
+        "assumptions": {
+            "maker_fee": float(first.maker_fee), "taker_fee": float(first.taker_fee),
+            "slippage": float(PaperExchange({}, {}).slippage),
+        },
+    }
+    data = to_json(results, parity, float(config.capital_usdt) - sum(budgets.values()), extra)
+    stem = Path(out_dir) / f"backtest-{date.today().isoformat()}"
+    save_json(data, stem.with_suffix(".json"))
+    report = write_report(data, stem.with_suffix(".html"))
+
+    for name, curve in data["portfolio"].items():
+        m = curve["metrics"]
+        log.info(
+            "out-of-sample %-9s return=%+.1f%% per_year=%+.1f%% max_drawdown=%.1f%%",
+            name, m["total_return"] * 100, m["cagr"] * 100, m["max_drawdown"] * 100,
+        )
+    log.info("recommended settings: %s", data["recommended"])
+    log.info("report: %s", report.resolve())
+    return 0
+
+
+def cmd_report(json_path: str, out: str | None) -> int:
+    import json
+    from pathlib import Path
+
+    from mexcbot.backtest.report import write_report
+
+    src = Path(json_path)
+    path = write_report(json.loads(src.read_text(encoding="utf-8")), Path(out) if out else src.with_suffix(".html"))
+    print(path.resolve())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mexcbot", description="MEXC spot trading bot")
     parser.add_argument("-c", "--config", default="config.yaml", help="path to config YAML")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="verify config, connectivity and API key")
     sub.add_parser("run", help="run the grid bot")
+    dl = sub.add_parser("download-data", help="download 1-minute history for backtesting")
+    dl.add_argument("--months", type=int, default=36)
+    bt = sub.add_parser("backtest", help="walk-forward backtest + HTML report")
+    bt.add_argument("--months", type=int, default=36)
+    bt.add_argument("--out", default="reports", help="output directory")
+    bt.add_argument("--workers", type=int, default=None, help="parallel processes (default: CPUs - 1)")
+    rp = sub.add_parser("report", help="re-render an HTML report from a backtest JSON file")
+    rp.add_argument("json_path")
+    rp.add_argument("--out", default=None)
     args = parser.parse_args(argv)
+
+    try:
+        # Backtesting is CPU-bound and uses worker processes, not asyncio.
+        if args.command == "download-data":
+            return cmd_download_data(args.config, args.months)
+        if args.command == "backtest":
+            return cmd_backtest(args.config, args.months, args.out, args.workers)
+        if args.command == "report":
+            return cmd_report(args.json_path, args.out)
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        return 2
 
     commands = {"check": cmd_check, "run": cmd_run}
     try:

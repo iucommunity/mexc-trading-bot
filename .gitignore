@@ -23,6 +23,7 @@ htmlcov/
 # Bot runtime data
 data/
 logs/
+reports/
 *.db
 *.sqlite
 *.log
@@ -32,3 +33,4 @@ logs/
 .idea/
 .DS_Store
 Thumbs.db
+.playwright-mcp/
