@@ -11,6 +11,7 @@ capital_usdt: 1000
 reserve_pct: 20
 
 # Grid settings shared by all pairs (each pair can override them below).
+# Defaults chosen from the 2026-10-10 walk-forward backtest (see README "Backtesting").
 grid:
   spacing_pct: 1.0          # distance between grid levels
   range:                    # auto range = current price +/- (atr_multiplier x daily ATR)
@@ -20,9 +21,9 @@ grid:
     max_pct: 25             # never wider than +/-25%
   stop_loss_pct: 5          # sell everything if price drops 5% below the grid's lower bound
   trail_up: true            # re-centre the grid when price breaks above the upper bound
-  restart_after_stop_hours: null   # null = stay stopped after a stop-loss until restarted
+  restart_after_stop_hours: 24     # restart 24h after a stop-loss (still waits for an uptrend); null = stay stopped
   trend:                    # only run the grid while price is above its N-day average
-    enabled: false
+    enabled: true
     sma_days: 50
     on_downtrend: exit      # ignore | pause_buys | exit (sell to USDT, restart when trend recovers)
 

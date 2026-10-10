@@ -47,8 +47,8 @@ operation, and MEXC spot maker fees are 0%.
 | `grid.range.*` | ±3×daily ATR, clamped to 5–25% | Auto range, sized to current volatility |
 | `grid.stop_loss_pct` | 5 | Sell everything if price falls 5% below the range |
 | `grid.trail_up` | true | Re-centre the grid when price breaks above the range |
-| `grid.restart_after_stop_hours` | null | Stay stopped after a stop-loss until restarted |
-| `grid.trend.*` | off, 50-day, exit | Only run while price is above its N-day average; exit or pause buys below it |
+| `grid.restart_after_stop_hours` | 24 | Restart 24h after a stop-loss (once the trend allows); null = stay stopped |
+| `grid.trend.*` | on, 50-day, exit | Only run while price is above its N-day average; sell to USDT below it |
 
 **Where it makes money:** sideways, choppy markets. **Where it loses:** strong downtrends,
 where it accumulates coins on the way down until the stop-loss sells them at a loss.
