@@ -23,6 +23,7 @@ from mexcbot.exchange import MexcClient
 from mexcbot.grid.bot import GridBot, GridState
 from mexcbot.grid.engine import GridError
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
+from mexcbot.reconcile import check_books
 from mexcbot.store import StateStore
 
 log = logging.getLogger("mexcbot.runner")
@@ -36,14 +37,20 @@ HELP = (
 )
 
 
+TWIN_KEY = "twin:"  # state key prefix of the simulated twin grids
+
+
 def state_path(config: BotConfig):
     return config.data_dir / f"state-{config.mode.value}.db"
 
 
-def status_text(bots: list[GridBot], reserve: Decimal, mode: Mode) -> str:
+def status_text(bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = ()) -> str:
     start = sum(b.initial_budget for b in bots) + reserve
     total = sum(b.equity(b.last_price or Decimal(0)) for b in bots) + reserve
     lines = [f"{mode.value.upper()} | equity {total:.2f} USDT | {total - start:+.2f} ({(total / start - 1) * 100:+.2f}%)"]
+    if twins:
+        twin_total = sum(t.equity(t.last_price or Decimal(0)) for t in twins) + reserve
+        lines.append(f"Simulated twin: {twin_total:.2f} USDT ({twin_total - start:+.2f})")
     for b in bots:
         eq = b.equity(b.last_price or Decimal(0))
         state = b.state.value + (" (buys paused)" if b.buys_paused else "") + (" (manual)" if b.manual_stop else "")
@@ -99,15 +106,50 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             if bot.symbol in top_ups:
                 log.info(await bot.add_capital(top_ups[bot.symbol]))
 
+        # Live mode runs a simulated twin of every grid on the same prices, so the weekly
+        # review can compare real fills with what the backtest model expects.
+        twins: list[GridBot] = []
+        twin_exchange: PaperExchange | None = None
+        if live:
+            saved_ex = store.load_value("twin_exchange")
+            twin_exchange = PaperExchange.from_dict(markets, saved_ex) if saved_ex else PaperExchange(markets, {})
+            twin_broker = PaperBroker(client, twin_exchange)
+            logging.getLogger("twin").setLevel(logging.WARNING)
+            for bot in bots:
+                twin = GridBot(bot.symbol, bot.market, bot.settings, bot.initial_budget, twin_broker)
+                twin.log = logging.getLogger(f"twin.{bot.symbol}")
+                saved = store.load_bot(TWIN_KEY + bot.symbol)
+                if saved:
+                    twin.restore(saved)
+                    if bot.symbol in top_ups:
+                        twin_exchange.free[bot.market.quote] += top_ups[bot.symbol]
+                        await twin.add_capital(top_ups[bot.symbol])
+                else:
+                    await seed_twin(twin, bot, twin_exchange)
+                    log.info("%s: simulated twin started from the live grid's current state", bot.symbol)
+                twins.append(twin)
+
         reserve = config.capital_usdt - sum(config.budget_for(s) for s in config.symbols)
         lock = asyncio.Lock()
+
+        capital = sum((b.initial_budget for b in bots), Decimal(0)) + reserve
+        capital_history = store.load_value("capital_history") or {"entries": []}
+        if not capital_history["entries"] or Decimal(capital_history["entries"][-1][1]) != capital:
+            capital_history["entries"].append([int(time.time() * 1000), str(capital)])
+            store.save({}, {"capital_history": capital_history})
 
         def persist() -> None:
             fills = [f for b in bots for f in b.journal]
             events = [(b.symbol, ts, kind, msg) for b in bots for ts, kind, msg in b.events]
-            values = {"paper_exchange": paper_exchange.to_dict()} if paper_exchange else None
-            store.save({b.symbol: b.to_dict() for b in bots}, values, fills, events)
-            for b in bots:
+            states = {b.symbol: b.to_dict() for b in bots}
+            states.update({TWIN_KEY + t.symbol: t.to_dict() for t in twins})
+            values = {}
+            if paper_exchange:
+                values["paper_exchange"] = paper_exchange.to_dict()
+            if twin_exchange:
+                values["twin_exchange"] = twin_exchange.to_dict()
+            store.save(states, values, fills, events)
+            for b in bots + twins:
                 b.journal.clear()
                 b.events.clear()
             if bridge:
@@ -117,6 +159,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
         def record_equity() -> None:
             detail = {b.symbol: str(b.equity(b.last_price or Decimal(0))) for b in bots}
             total = sum(Decimal(v) for v in detail.values()) + reserve
+            if twins:
+                detail["twin_total"] = str(sum(t.equity(t.last_price or Decimal(0)) for t in twins) + reserve)
             store.record_equity(int(time.time() * 1000), str(total), detail)
 
         async def handle_command(command: str) -> str:
@@ -124,7 +168,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 return HELP
             async with lock:
                 if command == "/status":
-                    return status_text(bots, reserve, config.mode)
+                    return status_text(bots, reserve, config.mode, twins)
                 if command == "/pause":
                     replies = [await b.pause() for b in bots]
                 elif command == "/resume":
@@ -133,6 +177,16 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                     replies = [await b.halt() for b in bots]
                 else:
                     return f"Unknown command {command}.\n\n{HELP}"
+                for twin in twins:  # the twin mirrors manual actions so the comparison stays fair
+                    try:
+                        if command == "/pause":
+                            await twin.pause()
+                        elif command == "/resume":
+                            twin.resume()
+                        else:
+                            await twin.halt()
+                    except Exception:
+                        log.exception("twin %s: could not mirror %s", twin.symbol, command)
                 persist()
                 return "\n".join(replies)
 
@@ -142,17 +196,30 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 last = store.load_value("last_summary") or {}
                 if now.hour == config.telegram.daily_summary_utc_hour and last.get("date") != now.date().isoformat():
                     trips = sum(b.round_trips for b in bots)
-                    text = "Daily summary\n" + status_text(bots, reserve, config.mode)
+                    text = "Daily summary\n" + status_text(bots, reserve, config.mode, twins)
                     if last:
                         text += f"\nRound trips since last summary: {trips - last['round_trips']}"
+                    if live:
+                        async with lock:  # never check in the middle of a trading step
+                            try:
+                                problems = await check_books(client.exchange, bots)
+                            except Exception as e:
+                                problems = [f"books check failed: {e}"]
+                        checks = store.load_value("books_checks") or {"entries": []}
+                        checks["entries"] = (checks["entries"] + [[int(time.time() * 1000), problems]])[-60:]
+                        store.save({}, {"books_checks": checks})
+                        text += ("\nBooks vs MEXC: match" if not problems
+                                 else "\nBOOKS MISMATCH - please check:\n" + "\n".join(problems))
                     bridge.notify(text)
                     store.save({}, {"last_summary": {"date": now.date().isoformat(), "round_trips": trips}})
                 await asyncio.sleep(60)
 
+        record_equity()  # baseline at every start, so reviews have a starting value
+
         try:
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(run_bots(bots, config.poll_interval_sec, config.status_interval_min,
-                                           persist, record_equity, lock))
+                                           persist, record_equity, lock, twins))
                 if bridge:
                     bridge.notify(f"mexcbot started ({config.mode.value} mode)\n" + status_text(bots, reserve, config.mode)
                                   + "\n\nSend /help for commands.")
@@ -165,6 +232,18 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             store.close()
             if bridge:
                 await bridge.client.close()
+
+
+async def seed_twin(twin: GridBot, live: GridBot, exchange: PaperExchange) -> None:
+    """Start a simulated twin from the live grid's exact state: same engine, coins and orders."""
+    snapshot = live.to_dict()
+    snapshot["orders"], snapshot["pending"] = {}, {}
+    twin.restore(snapshot)
+    exchange.free[live.market.quote] += live.quote
+    exchange.free[live.market.base] += live.base
+    if twin.state is GridState.RUNNING and twin.engine:
+        for slot in sorted(set(live.orders.values()) | set(live.pending)):
+            await twin._place(twin.engine.slots[slot].next_order())
 
 
 async def preflight_live(bots: list[GridBot], broker: LiveBroker, client: MexcClient, top_up: Decimal) -> None:
@@ -199,6 +278,7 @@ async def run_bots(
     after_cycle: Callable[[], None] | None = None,
     on_status: Callable[[], None] | None = None,
     lock: asyncio.Lock | None = None,
+    shadow: list[GridBot] = (),
 ) -> None:
     lock = lock or asyncio.Lock()
     last_status = time.monotonic()
@@ -216,6 +296,14 @@ async def run_bots(
                     log.warning("%s: network error, retrying next poll: %s", bot.symbol, e)
                 except Exception:
                     log.exception("%s: unexpected error, retrying next poll", bot.symbol)
+            for twin in shadow:  # simulated twins never affect live trading
+                try:
+                    if twin.state is GridState.NEW:
+                        await twin.start()
+                    else:
+                        await twin.step()
+                except Exception as e:
+                    log.debug("twin %s: %s", twin.symbol, e)
             if after_cycle:
                 after_cycle()
 

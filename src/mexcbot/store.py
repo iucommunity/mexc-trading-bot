@@ -53,7 +53,7 @@ class StateStore:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=30)  # the weekly review reads while the bot writes
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
 
@@ -103,6 +103,24 @@ class StateStore:
                 "INSERT OR REPLACE INTO equity (ts_ms, total, detail) VALUES (?, ?, ?)",
                 (ts_ms, total, json.dumps(detail)),
             )
+
+    def equity_between(self, start_ms: int, end_ms: int) -> list[tuple[int, str, dict]]:
+        rows = self.db.execute(
+            "SELECT ts_ms, total, detail FROM equity WHERE ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms", (start_ms, end_ms)
+        ).fetchall()
+        return [(ts, total, json.loads(detail)) for ts, total, detail in rows]
+
+    def fills_between(self, start_ms: int, end_ms: int) -> list[tuple]:
+        return self.db.execute(
+            "SELECT ts_ms, symbol, side, price, amount, fee, fee_currency FROM fills "
+            "WHERE ts_ms >= ? AND ts_ms <= ? ORDER BY id", (start_ms, end_ms)
+        ).fetchall()
+
+    def events_between(self, start_ms: int, end_ms: int) -> list[tuple]:
+        return self.db.execute(
+            "SELECT ts_ms, symbol, kind, message FROM events WHERE ts_ms >= ? AND ts_ms <= ? ORDER BY id",
+            (start_ms, end_ms),
+        ).fetchall()
 
     def recent_fills(self, limit: int = 20) -> list[tuple]:
         return self.db.execute(

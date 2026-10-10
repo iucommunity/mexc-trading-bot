@@ -147,6 +147,46 @@ async def cmd_live_selftest(config_path: str) -> int:
                 print("   (test order cancelled during clean-up)")
 
 
+async def cmd_review(config_path: str, send: bool, days: int, settings: bool) -> int:
+    """Weekly review: print it, and with --send deliver it to Telegram."""
+    from mexcbot.notify.telegram import TelegramClient
+    from mexcbot.review import build_review, now_ms, remember_review, settings_check
+    from mexcbot.store import StateStore
+
+    config = load_config(config_path)
+    setup_logging(config.log_dir, config.log_level)
+    path = state_path(config)
+    if not path.exists():
+        print(f"No saved state for mode '{config.mode.value}' yet.")
+        return 0
+    lines = None
+    if settings:
+        try:
+            lines = await asyncio.to_thread(settings_check, config, config.data_dir)
+        except Exception as e:  # the review still goes out without this part
+            log.exception("settings check failed")
+            lines = [f"settings check failed: {e}"]
+    store = StateStore(path)
+    try:
+        text = build_review(config, store, now_ms(), days, lines)
+        print(text)
+        if send:
+            secrets = Secrets()
+            if not secrets.has_telegram:
+                print("Telegram is not configured; not sent.")
+                return 1
+            client = TelegramClient(secrets.telegram_bot_token.get_secret_value())
+            try:
+                await client.send_message(secrets.telegram_chat_id, text)
+            finally:
+                await client.close()
+            remember_review(config, store, now_ms())
+            print("Sent to Telegram.")
+    finally:
+        store.close()
+    return 0
+
+
 def cmd_status(config_path: str) -> int:
     """Summarise the saved state without contacting the exchange."""
     from datetime import datetime, timezone
@@ -302,6 +342,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="show the saved bot state and recent activity")
     sub.add_parser("telegram-setup", help="find your Telegram chat id and send a test message")
     sub.add_parser("live-selftest", help="place and cancel one tiny unfillable order on MEXC")
+    rv = sub.add_parser("review", help="weekly review: results, twin, books, settings, capital step")
+    rv.add_argument("--send", action="store_true", help="send it to Telegram")
+    rv.add_argument("--days", type=int, default=7)
+    rv.add_argument("--no-settings-check", action="store_true", help="skip the 12-month settings sweep")
     dl = sub.add_parser("download-data", help="download 1-minute history for backtesting")
     dl.add_argument("--months", type=int, default=36)
     bt = sub.add_parser("backtest", help="walk-forward backtest + HTML report")
@@ -332,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         "run": lambda: cmd_run(args.config, args.confirm_live),
         "telegram-setup": cmd_telegram_setup,
         "live-selftest": lambda: cmd_live_selftest(args.config),
+        "review": lambda: cmd_review(args.config, args.send, args.days, not args.no_settings_check),
     }[args.command]()
     try:
         # aiodns (used by ccxt/aiohttp) needs a selector loop on Windows.

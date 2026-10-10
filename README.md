@@ -63,6 +63,25 @@ commands from your chat only:
 Setup: create a bot with @BotFather, put its token in `.env` as `TELEGRAM_BOT_TOKEN`, send
 it `/start`, run `mexcbot telegram-setup` to get your chat id, and add `TELEGRAM_CHAT_ID`.
 
+**Weekly review** (`mexcbot review --send`, scheduled every Monday by
+`scripts\install-review-task.ps1`) sends a Telegram report:
+
+- the week's result in USDT with deposits excluded, and whether it was a normal week by the
+  strategy's 2018–2026 history (normal week −3.8% to +4.1%)
+- live vs a **simulated twin**: a paper copy of each grid, started from the live grid's exact
+  state, run on the same prices and given the same top-ups and commands. A gap means real
+  fills differ from the backtest model
+- round trips, stop-losses, trend exits and fees
+- the daily **books check**: the bot's orders and coins compared with MEXC (also in the daily
+  summary, alerting on any mismatch)
+- a **settings check**: the 60-setting sweep re-run on the latest 12 months, ranking the live
+  settings. A flag means "watch", not "change": act only if it persists for several weeks
+- whether the criteria for the next capital step are met (days at the current size, clean
+  books checks, live tracking the twin)
+
+**Raising capital:** increase `capital_usdt` in `config.yaml` and restart the task. Running
+grids are topped up and rebuilt around the current price; lowering capital is not automatic.
+
 **Run 24/7 on Windows** (starts at boot, restarts after crashes, no login needed), from an
 elevated PowerShell in the repo folder:
 
@@ -151,6 +170,8 @@ src/mexcbot/
     live.py         real MEXC orders: client ids, fill polling, orphan sweep, exact fees
   store.py          SQLite state, trade journal, events, equity history
   notify/telegram.py  Telegram alerts, daily summary and phone commands
+  reconcile.py      books check: bot records vs MEXC orders and balances
+  review.py         weekly review: results, twin, history ranges, settings check, capital step
   backtest/
     data.py         history download (checksummed), daily resampling, MEXC parity check
     simulate.py     replays 1m candles through GridBot, skipping idle candles
