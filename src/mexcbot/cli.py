@@ -187,6 +187,47 @@ async def cmd_review(config_path: str, send: bool, days: int, settings: bool) ->
     return 0
 
 
+async def cmd_futures_selftest(config_path: str) -> int:
+    """Prove futures access: move 15 USDT to futures, place and cancel one unfillable short
+    (20% above market), and move the USDT back."""
+    from decimal import Decimal
+
+    from mexcbot.broker.futures import LiveFuturesBroker, swap_symbol
+
+    config = load_config(config_path)
+    secrets = Secrets()
+    if not secrets.has_exchange_keys:
+        raise ConfigError("futures-selftest needs MEXC_API_KEY and MEXC_API_SECRET in .env")
+    broker = LiveFuturesBroker(secrets.mexc_api_key.get_secret_value(), secrets.mexc_api_secret.get_secret_value())
+    ex, symbol = broker.ex, swap_symbol(config.symbols[0])
+    order_id, moved = None, False
+    try:
+        print(f"1. Hedge position mode: {'yes' if await broker.hedge_mode() else 'NO - switch it on in MEXC futures settings'}")
+        await broker.transfer_to_futures(Decimal(15))
+        moved = True
+        print(f"2. Moved 15 USDT to futures (futures free: {await broker.futures_free_usdt()})")
+        last = (await ex.fetch_ticker(symbol))["last"]
+        order = await ex.create_order(symbol, "limit", "sell", 1, round(last * 1.2, 1),
+                                      {"marginMode": "isolated", "leverage": 1, "hedged": True})
+        order_id = order["id"]
+        visible = any(o["id"] == order_id for o in await ex.fetch_open_orders(symbol))
+        print(f"3. Placed 1-contract short 20% above {last}: visible {'yes' if visible else 'NO'}")
+        await ex.cancel_order(order_id, symbol)
+        order_id = None
+        gone = not await ex.fetch_open_orders(symbol) and await broker.short_position(config.symbols[0]) is None
+        print(f"4. Cancelled, no position: {'yes' if gone else 'NO'}")
+        print("FUTURES SELF-TEST PASSED" if visible and gone else "FUTURES SELF-TEST FAILED")
+        return 0 if visible and gone else 1
+    finally:
+        if order_id:
+            await ex.cancel_order(order_id, symbol)
+        if moved:
+            back = await broker.futures_free_usdt()
+            await broker.transfer_to_spot(back)
+            print(f"5. Moved {back:.2f} USDT back to spot")
+        await broker.close()
+
+
 def cmd_status(config_path: str) -> int:
     """Summarise the saved state without contacting the exchange."""
     from datetime import datetime, timezone
@@ -342,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="show the saved bot state and recent activity")
     sub.add_parser("telegram-setup", help="find your Telegram chat id and send a test message")
     sub.add_parser("live-selftest", help="place and cancel one tiny unfillable order on MEXC")
+    sub.add_parser("futures-selftest", help="check futures access with one unfillable short, then clean up")
     rv = sub.add_parser("review", help="weekly review: results, twin, books, settings, capital step")
     rv.add_argument("--send", action="store_true", help="send it to Telegram")
     rv.add_argument("--days", type=int, default=7)
@@ -376,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         "run": lambda: cmd_run(args.config, args.confirm_live),
         "telegram-setup": cmd_telegram_setup,
         "live-selftest": lambda: cmd_live_selftest(args.config),
+        "futures-selftest": lambda: cmd_futures_selftest(args.config),
         "review": lambda: cmd_review(args.config, args.send, args.days, not args.no_settings_check),
     }[args.command]()
     try:

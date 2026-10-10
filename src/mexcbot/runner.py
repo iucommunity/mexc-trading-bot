@@ -16,12 +16,14 @@ from typing import Callable
 
 import ccxt.async_support as ccxt
 
+from mexcbot.broker.futures import LiveFuturesBroker, PaperFutures, swap_symbol
 from mexcbot.broker.live import LiveBroker
 from mexcbot.broker.paper import PaperBroker, PaperExchange
 from mexcbot.config import BotConfig, ConfigError, Mode, Secrets
 from mexcbot.exchange import MexcClient
 from mexcbot.grid.bot import GridBot, GridState
 from mexcbot.grid.engine import GridError
+from mexcbot.grid.short import ShortSleeve, SleeveState
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
 from mexcbot.store import StateStore
@@ -38,26 +40,38 @@ HELP = (
 
 
 TWIN_KEY = "twin:"  # state key prefix of the simulated twin grids
+SHORT_KEY = "short:"  # state key prefix of the short sleeves
+FUNDING_HOURS = (0, 8, 16)  # UTC funding settlements on MEXC perpetuals
 
 
 def state_path(config: BotConfig):
     return config.data_dir / f"state-{config.mode.value}.db"
 
 
-def status_text(bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = ()) -> str:
+def coin_equity(bot: GridBot, sleeves: dict[str, ShortSleeve]) -> Decimal:
+    """Grid equity plus whatever the coin's short would hand back now."""
+    sleeve = sleeves.get(bot.symbol)
+    return bot.equity(bot.last_price or Decimal(0)) + (sleeve.equity() if sleeve else 0)
+
+
+def status_text(bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = (),
+                sleeves: dict[str, ShortSleeve] | None = None, twin_sleeves: dict[str, ShortSleeve] | None = None) -> str:
+    sleeves, twin_sleeves = sleeves or {}, twin_sleeves or {}
     start = sum(b.initial_budget for b in bots) + reserve
-    total = sum(b.equity(b.last_price or Decimal(0)) for b in bots) + reserve
+    total = sum(coin_equity(b, sleeves) for b in bots) + reserve
     lines = [f"{mode.value.upper()} | equity {total:.2f} USDT | {total - start:+.2f} ({(total / start - 1) * 100:+.2f}%)"]
     if twins:
-        twin_total = sum(t.equity(t.last_price or Decimal(0)) for t in twins) + reserve
+        twin_total = sum(coin_equity(t, twin_sleeves) for t in twins) + reserve
         lines.append(f"Simulated twin: {twin_total:.2f} USDT ({twin_total - start:+.2f})")
     for b in bots:
-        eq = b.equity(b.last_price or Decimal(0))
+        eq = coin_equity(b, sleeves)
         state = b.state.value + (" (buys paused)" if b.buys_paused else "") + (" (manual)" if b.manual_stop else "")
         lines.append(
             f"{b.symbol} {state}: {eq:.2f} USDT ({(eq / b.initial_budget - 1) * 100:+.2f}%), "
             f"price {b.last_price}, round trips {b.round_trips}, open orders {len(b.orders)}"
         )
+        if b.symbol in sleeves:
+            lines.append(f"  {sleeves[b.symbol].summary()}")
     return "\n".join(lines)
 
 
@@ -129,6 +143,44 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                     log.info("%s: simulated twin started from the live grid's current state", bot.symbol)
                 twins.append(twin)
 
+        # Short side: a sleeve per coin (real futures in live mode, simulated in paper mode),
+        # plus simulated sleeves for the twins.
+        sleeves: dict[str, ShortSleeve] = {}
+        twin_sleeves: dict[str, ShortSleeve] = {}
+        live_futures: LiveFuturesBroker | None = None
+        twin_futures: PaperFutures | None = None
+        paper_futures: PaperFutures | None = None
+        if config.short.enabled or any(store.load_bot(SHORT_KEY + s) for s in config.symbols):
+            keys = (secrets.mexc_api_key.get_secret_value(), secrets.mexc_api_secret.get_secret_value())                 if secrets.has_exchange_keys else ("", "")  # contract sizes are public data
+            live_futures = LiveFuturesBroker(*keys)
+            sizes = {s: await live_futures.contract_size(s) for s in config.symbols}
+            if live:
+                if not await live_futures.hedge_mode():
+                    raise ConfigError("the MEXC futures account must be in hedge position mode for the short side")
+                main_futures = live_futures
+            else:
+                paper_futures = PaperFutures(client.fetch_last_price, sizes)
+                if saved_pf := store.load_value("paper_futures"):
+                    paper_futures.restore(saved_pf)
+                main_futures = paper_futures
+            for bot in bots:
+                sleeve = ShortSleeve(bot, main_futures, config.short)
+                if saved := store.load_bot(SHORT_KEY + bot.symbol):
+                    sleeve.restore(saved)
+                sleeves[bot.symbol] = sleeve
+            if twins:
+                twin_futures = PaperFutures(client.fetch_last_price, sizes)
+                if saved_tf := store.load_value("twin_futures"):
+                    twin_futures.restore(saved_tf)
+                for twin in twins:
+                    sleeve = ShortSleeve(twin, twin_futures, config.short)
+                    if saved := store.load_bot(TWIN_KEY + SHORT_KEY + twin.symbol):
+                        sleeve.restore(saved)
+                    twin_sleeves[twin.symbol] = sleeve
+            for group in (sleeves, twin_sleeves):
+                for sleeve in group.values():
+                    sleeve.peers = list(group.values())
+
         reserve = config.capital_usdt - sum(config.budget_for(s) for s in config.symbols)
         lock = asyncio.Lock()
 
@@ -143,11 +195,17 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             events = [(b.symbol, ts, kind, msg) for b in bots for ts, kind, msg in b.events]
             states = {b.symbol: b.to_dict() for b in bots}
             states.update({TWIN_KEY + t.symbol: t.to_dict() for t in twins})
+            states.update({SHORT_KEY + s: sl.to_dict() for s, sl in sleeves.items()})
+            states.update({TWIN_KEY + SHORT_KEY + s: sl.to_dict() for s, sl in twin_sleeves.items()})
             values = {}
             if paper_exchange:
                 values["paper_exchange"] = paper_exchange.to_dict()
             if twin_exchange:
                 values["twin_exchange"] = twin_exchange.to_dict()
+            if paper_futures:
+                values["paper_futures"] = paper_futures.to_dict()
+            if twin_futures:
+                values["twin_futures"] = twin_futures.to_dict()
             store.save(states, values, fills, events)
             for b in bots + twins:
                 b.journal.clear()
@@ -156,11 +214,18 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 for symbol, _, _, message in events:
                     bridge.notify(f"{symbol}: {message}")
 
+        for group in (sleeves, twin_sleeves):
+            for sleeve in group.values():
+                sleeve.on_change = lambda: persist()  # save before every exchange action
+
+        for sleeve in sleeves.values():  # resolve anything a crash interrupted
+            await sleeve.reconcile()
+
         def record_equity() -> None:
-            detail = {b.symbol: str(b.equity(b.last_price or Decimal(0))) for b in bots}
+            detail = {b.symbol: str(coin_equity(b, sleeves)) for b in bots}
             total = sum(Decimal(v) for v in detail.values()) + reserve
             if twins:
-                detail["twin_total"] = str(sum(t.equity(t.last_price or Decimal(0)) for t in twins) + reserve)
+                detail["twin_total"] = str(sum(coin_equity(t, twin_sleeves) for t in twins) + reserve)
             store.record_equity(int(time.time() * 1000), str(total), detail)
 
         async def handle_command(command: str) -> str:
@@ -168,7 +233,11 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 return HELP
             async with lock:
                 if command == "/status":
-                    return status_text(bots, reserve, config.mode, twins)
+                    return status_text(bots, reserve, config.mode, twins, sleeves, twin_sleeves)
+                if command in ("/pause", "/stop"):  # a short is never left running unattended
+                    for group in (sleeves, twin_sleeves):
+                        for sleeve in group.values():
+                            await sleeve.close(f"{command} command")
                 if command == "/pause":
                     replies = [await b.pause() for b in bots]
                 elif command == "/resume":
@@ -196,13 +265,15 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 last = store.load_value("last_summary") or {}
                 if now.hour == config.telegram.daily_summary_utc_hour and last.get("date") != now.date().isoformat():
                     trips = sum(b.round_trips for b in bots)
-                    text = "Daily summary\n" + status_text(bots, reserve, config.mode, twins)
+                    text = "Daily summary\n" + status_text(bots, reserve, config.mode, twins, sleeves, twin_sleeves)
                     if last:
                         text += f"\nRound trips since last summary: {trips - last['round_trips']}"
                     if live:
                         async with lock:  # never check in the middle of a trading step
                             try:
                                 problems = await check_books(client.exchange, bots)
+                                if live and sleeves:
+                                    problems += await check_shorts(live_futures, sleeves)
                             except Exception as e:
                                 problems = [f"books check failed: {e}"]
                         checks = store.load_value("books_checks") or {"entries": []}
@@ -218,20 +289,40 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
 
         try:
             async with asyncio.TaskGroup() as tasks:
+                funding = {"last": None}
+
+                async def twin_funding() -> None:
+                    """Credit the twin's shorts with the real funding rate at each settlement."""
+                    if not twin_futures:
+                        return
+                    now = datetime.now(timezone.utc)
+                    slot = (now.date(), max(h for h in FUNDING_HOURS if h <= now.hour))
+                    if funding["last"] is None:
+                        funding["last"] = slot
+                    elif slot != funding["last"]:
+                        funding["last"] = slot
+                        for symbol in twin_futures.positions:
+                            rate = (await client.exchange.fetch_funding_rate(swap_symbol(symbol))).get("fundingRate")
+                            if rate is not None:
+                                twin_futures.apply_funding(symbol, Decimal(str(rate)), await client.fetch_last_price(symbol))
+
                 tasks.create_task(run_bots(bots, config.poll_interval_sec, config.status_interval_min,
-                                           persist, record_equity, lock, twins))
+                                           persist, record_equity, lock, twins, sleeves, twin_sleeves, twin_funding))
                 if bridge:
-                    bridge.notify(f"mexcbot started ({config.mode.value} mode)\n" + status_text(bots, reserve, config.mode)
+                    bridge.notify(f"mexcbot started ({config.mode.value} mode)\n"
+                                  + status_text(bots, reserve, config.mode, twins, sleeves, twin_sleeves)
                                   + "\n\nSend /help for commands.")
                     tasks.create_task(bridge.run_sender())
                     tasks.create_task(bridge.run_commands(handle_command))
                     tasks.create_task(daily_summary())
         finally:
             persist()
-            log_status(bots)
+            log_status(bots, sleeves)
             store.close()
             if bridge:
                 await bridge.client.close()
+            if live_futures:
+                await live_futures.close()
 
 
 async def seed_twin(twin: GridBot, live: GridBot, exchange: PaperExchange) -> None:
@@ -279,17 +370,26 @@ async def run_bots(
     on_status: Callable[[], None] | None = None,
     lock: asyncio.Lock | None = None,
     shadow: list[GridBot] = (),
+    sleeves: dict[str, ShortSleeve] | None = None,
+    shadow_sleeves: dict[str, ShortSleeve] | None = None,
+    extra: Callable | None = None,
 ) -> None:
+    sleeves, shadow_sleeves = sleeves or {}, shadow_sleeves or {}
     lock = lock or asyncio.Lock()
     last_status = time.monotonic()
     while True:
         async with lock:
             for bot in bots:
+                sleeve = sleeves.get(bot.symbol)
                 try:
+                    if sleeve:
+                        await sleeve.before_grid_step()  # hand USDT back before a grid restart
                     if bot.state is GridState.NEW:
                         await bot.start()
                     else:
                         await bot.step()
+                    if sleeve:
+                        await sleeve.after_grid_step()
                 except GridError:
                     raise  # configuration problem - retrying won't help
                 except ccxt.NetworkError as e:
@@ -297,24 +397,51 @@ async def run_bots(
                 except Exception:
                     log.exception("%s: unexpected error, retrying next poll", bot.symbol)
             for twin in shadow:  # simulated twins never affect live trading
+                sleeve = shadow_sleeves.get(twin.symbol)
                 try:
+                    if sleeve:
+                        await sleeve.before_grid_step()
                     if twin.state is GridState.NEW:
                         await twin.start()
                     else:
                         await twin.step()
+                    if sleeve:
+                        await sleeve.after_grid_step()
                 except Exception as e:
                     log.debug("twin %s: %s", twin.symbol, e)
+            if extra:
+                try:
+                    await extra()
+                except Exception as e:
+                    log.debug("extra cycle task: %s", e)
             if after_cycle:
                 after_cycle()
 
         if time.monotonic() - last_status >= status_interval_min * 60:
-            log_status(bots)
+            log_status(bots, sleeves)
             if on_status:
                 on_status()
             last_status = time.monotonic()
         await asyncio.sleep(poll_interval_sec)
 
 
-def log_status(bots: list[GridBot]) -> None:
+def log_status(bots: list[GridBot], sleeves: dict[str, ShortSleeve] | None = None) -> None:
     for bot in bots:
-        log.info("STATUS %s", bot.summary())
+        extra = ""
+        if sleeves and bot.symbol in sleeves:
+            total = coin_equity(bot, sleeves)
+            extra = (f" | {sleeves[bot.symbol].summary()} | coin total {total:.2f} USDT "
+                     f"({(total / bot.initial_budget - 1) * 100:+.2f}%)")
+        log.info("STATUS %s%s", bot.summary(), extra)
+
+
+async def check_shorts(futures: LiveFuturesBroker, sleeves: dict[str, ShortSleeve]) -> list[str]:
+    """Each sleeve's position must match the exchange; a flat sleeve must have none."""
+    problems = []
+    for symbol, sleeve in sleeves.items():
+        position = await futures.short_position(symbol)
+        held = position.contracts if position else 0
+        expected = sleeve.contracts if sleeve.state is SleeveState.OPEN else 0
+        if held != expected:
+            problems.append(f"{symbol} short: bot expects {expected} contracts, MEXC shows {held}")
+    return problems

@@ -69,6 +69,17 @@ class GridSettings(BaseModel):
     trend: TrendSettings = Field(default_factory=TrendSettings)
 
 
+class ShortSettings(BaseModel):
+    """Short side: while a coin's grid waits in USDT (downtrend), short its USDT perpetual."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    # Short notional as a share of the coin's grid equity (0.5 = half). Isolated margin.
+    size: Decimal = Field(default=Decimal("0.5"), gt=0, le=1)
+    leverage: int = Field(default=1, ge=1, le=2)
+
+
 class TelegramSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -107,6 +118,7 @@ class BotConfig(BaseModel):
     poll_interval_sec: float = Field(default=5.0, gt=0)
     status_interval_min: float = Field(default=60.0, gt=0)
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
+    short: ShortSettings = Field(default_factory=ShortSettings)
     data_dir: Path = Path("data")
     log_dir: Path = Path("logs")
     log_level: str = "INFO"

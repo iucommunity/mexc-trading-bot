@@ -37,6 +37,14 @@ pairs:
     # grid:                 # example per-pair override
     #   spacing_pct: 1.2
 
+# Short side: while a coin's grid waits in USDT (price below its 50-day average), short the
+# coin's USDT perpetual on MEXC futures with part of that USDT; closed when the trend recovers.
+# Needs Futures (view + order placing) and Spot Transfer permissions on the API key.
+short:
+  enabled: false
+  size: 0.5        # short notional as a share of the coin's grid equity
+  leverage: 1      # isolated margin
+
 # Telegram alerts and phone commands (token and chat id go in .env)
 telegram:
   enabled: true

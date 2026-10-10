@@ -136,10 +136,14 @@ def build_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 
         lines.append(f"  {symbol}: {state}, {trips} round trips" + (f" (twin {twin_trips})" if twin_state else ""))
     events = store.events_between(start_ms, now_ms)
     for kind, label in (("stop_loss", "stop-losses"), ("trend_exit", "trend exits"), ("grid_started", "grid starts"),
-                        ("order_lost", "orders cancelled outside the bot")):
+                        ("order_lost", "orders cancelled outside the bot"), ("short_opened", "shorts opened"),
+                        ("short_closed", "shorts closed")):
         n = sum(1 for e in events if e[2] == kind)
         if n:
             lines.append(f"  {n} {label}")
+    for _, symbol, kind, message in events:
+        if kind in ("short_closed", "short_gone"):
+            lines.append(f"  {symbol} {message}")
     fees = Decimal(0)
     for _, symbol, side, price, amount, fee, currency in store.fills_between(start_ms, now_ms):
         if currency == "USDT":
