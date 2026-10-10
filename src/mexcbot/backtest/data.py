@@ -1,11 +1,13 @@
-"""Historical 1-minute candles for backtesting.
+"""Historical candles (1-minute for the grid simulator, daily for portfolio strategies).
 
 MEXC only serves ~30 days of 1m history, so we use Binance's public archive
 (data.binance.vision) as a price proxy - BTC/ETH spot prices are arbitraged to within
 a few basis points across major exchanges. `compare_with_mexc` measures how close.
 
-Cache layout: <data_dir>/history/<BTCUSDT>/<YYYY-MM>.npy, one float64 array per month
-with columns [timestamp_ms, open, high, low, close].
+Cache layout: <data_dir>/history/<BTCUSDT>/<YYYY-MM>.npy (1m) and
+<data_dir>/history-1d/<BTCUSDT>/<YYYY-MM>.npy (daily), one float64 array per month
+with columns [timestamp_ms, open, high, low, close]. Months before a coin was listed
+are cached as empty arrays.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +27,7 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-ARCHIVE_URL = "https://data.binance.vision/data/spot/monthly/klines/{pair}/1m/{pair}-1m-{month}.zip"
+ARCHIVE_URL = "https://data.binance.vision/data/spot/monthly/klines/{pair}/{interval}/{pair}-{interval}-{month}.zip"
 DAY_MS = 86_400_000
 TS, OPEN, HIGH, LOW, CLOSE = range(5)
 
@@ -64,18 +67,28 @@ def parse_kline_csv(raw: bytes) -> np.ndarray:
     return arr
 
 
-def download_month(pair: str, month: str, cache_dir: Path) -> Path:
+def cache_dir_for(data_dir: Path, interval: str) -> Path:
+    return data_dir / ("history" if interval == "1m" else f"history-{interval}")
+
+
+def download_month(pair: str, month: str, cache_dir: Path, interval: str = "1m", allow_missing: bool = False) -> Path:
     path = cache_dir / pair / f"{month}.npy"
     if path.exists():
         return path
-    url = ARCHIVE_URL.format(pair=pair, month=month)
-    blob = _fetch(url)
-    expected = _fetch(url + ".CHECKSUM").decode().split()[0]
-    actual = hashlib.sha256(blob).hexdigest()
-    if actual != expected:
-        raise IOError(f"checksum mismatch for {url}")
-    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
-        arr = parse_kline_csv(zf.read(zf.namelist()[0]))
+    url = ARCHIVE_URL.format(pair=pair, month=month, interval=interval)
+    try:
+        blob = _fetch(url)
+    except urllib.error.HTTPError as e:
+        if e.code != 404 or not allow_missing:
+            raise
+        arr = np.empty((0, 5))  # not listed yet that month
+    else:
+        expected = _fetch(url + ".CHECKSUM").decode().split()[0]
+        actual = hashlib.sha256(blob).hexdigest()
+        if actual != expected:
+            raise IOError(f"checksum mismatch for {url}")
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            arr = parse_kline_csv(zf.read(zf.namelist()[0]))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.npy")
     np.save(tmp, arr)
@@ -84,12 +97,24 @@ def download_month(pair: str, month: str, cache_dir: Path) -> Path:
     return path
 
 
-def download_history(symbols: list[str], months: list[str], data_dir: Path, workers: int = 8) -> None:
-    cache_dir = data_dir / "history"
+def download_history(
+    symbols: list[str], months: list[str], data_dir: Path, workers: int = 8,
+    interval: str = "1m", allow_missing: bool = False,
+) -> None:
+    cache_dir = cache_dir_for(data_dir, interval)
     jobs = [(archive_pair(s), m) for s in symbols for m in months]
     with ThreadPoolExecutor(workers) as pool:
-        for fut in [pool.submit(download_month, pair, m, cache_dir) for pair, m in jobs]:
+        futures = [pool.submit(download_month, pair, m, cache_dir, interval, allow_missing) for pair, m in jobs]
+        for fut in futures:
             fut.result()
+
+
+def load_daily(symbol: str, months: list[str], data_dir: Path) -> np.ndarray:
+    """Daily [ts, o, h, l, c] rows for the cached months (empty months skipped)."""
+    pair_dir = cache_dir_for(data_dir, "1d") / archive_pair(symbol)
+    parts = [np.load(pair_dir / f"{m}.npy") for m in months if (pair_dir / f"{m}.npy").exists()]
+    arr = np.concatenate([a for a in parts if len(a)]) if parts else np.empty((0, 5))
+    return arr[np.argsort(arr[:, TS], kind="stable")]
 
 
 @dataclass

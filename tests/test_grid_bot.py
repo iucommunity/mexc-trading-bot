@@ -214,3 +214,39 @@ async def test_restart_after_stop_respects_trend():
     broker.move(90, minutes=DAY_MIN + 60)
     await bot.step()
     assert bot.state is GridState.WAITING  # cooldown over, but no uptrend yet
+
+
+async def test_no_stop_loss_holds_through_crash():
+    bot, broker, exchange = await started_bot(stop_loss_pct=None)
+    broker.move(60)  # far below the grid
+    await bot.step()
+    assert bot.state is GridState.RUNNING and bot.stop_losses == 0
+    assert all(o.side is Side.SELL for o in exchange.orders.values())  # every buy filled; waiting to sell
+    broker.move("99.5")
+    await bot.step()
+    assert bot.round_trips > 0  # the recovery sells the coins bought on the way down
+    assert_books_match(bot, exchange)
+
+
+async def test_fixed_range_mode():
+    bot, _, _ = await started_bot(range={"mode": "fixed", "down_pct": 50, "up_pct": 10})
+    assert bot.engine.lower == D("50.25")  # 100.5 x 0.5
+    assert bot.engine.upper <= D("110.55")
+
+
+async def test_trend_hysteresis_band():
+    flat_above = [100.0] * 49 + [101.5]  # last close 1.5% above a ~100 average
+    bot, broker, _ = await started_bot(flat_above, trend={"enabled": True, "sma_days": 50, "band_pct": 2})
+    assert bot.state is GridState.WAITING  # not 2% above yet
+
+    broker.daily_closes = [100.0] * 49 + [103.0]
+    broker.move("100.5", minutes=DAY_MIN)
+    await bot.step()
+    assert bot.state is GridState.RUNNING
+
+    broker.daily_closes = [100.0] * 49 + [99.0]  # 1% below: inside the band, stays on
+    broker.move("100.5", minutes=DAY_MIN)
+    assert await bot.trend_ok()
+    broker.daily_closes = [100.0] * 49 + [97.0]  # 3% below: clearly down
+    broker.move("100.5", minutes=DAY_MIN)
+    assert not await bot.trend_ok()

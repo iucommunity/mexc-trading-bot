@@ -62,14 +62,16 @@ def _key(params: dict[str, Any]) -> tuple:
     return tuple(sorted(params.items()))
 
 
-def plateau_scores(rows: list[tuple[dict, dict]], grid: dict[str, list]) -> list[float]:
+def plateau_scores(
+    rows: list[tuple[dict, dict]], grid: dict[str, list], ordered_axes: tuple[str, ...] = ORDERED_AXES
+) -> list[float]:
     """0.5 x own objective + 0.5 x mean objective of the existing one-step neighbours."""
     by_key = {_key(p): objective(m) for p, m in rows}
     scores = []
     for params, m in rows:
         own = objective(m)
         values = []
-        for axis in ORDERED_AXES:
+        for axis in ordered_axes:
             if axis not in grid or axis not in params:
                 continue
             levels = grid[axis]

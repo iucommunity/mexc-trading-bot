@@ -85,8 +85,12 @@ def apply_params(base: GridSettings, params: dict[str, Any]) -> GridSettings:
     """Apply flat sweep params (spacing_pct, atr_multiplier, ...) onto grid settings."""
     overrides: dict[str, Any] = {}
     for key, value in params.items():
-        if key in ("atr_multiplier", "atr_period", "min_pct", "max_pct"):
+        if key in ("atr_multiplier", "atr_period", "min_pct", "max_pct", "down_pct", "up_pct"):
             overrides.setdefault("range", {})[key] = value
+        elif key == "range_mode":
+            overrides.setdefault("range", {})["mode"] = value
+        elif key == "trend_band_pct":
+            overrides.setdefault("trend", {})["band_pct"] = value
         elif key == "trend_sma_days":  # None switches the trend filter off
             overrides.setdefault("trend", {}).update(
                 {"enabled": False} if value is None else {"enabled": True, "sma_days": value}

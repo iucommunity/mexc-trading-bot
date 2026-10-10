@@ -62,6 +62,7 @@ class GridBot:
         self.stopped_at_ms: int | None = None
         self.last_price: Decimal | None = None
         self._trend_cache: tuple[int, bool] | None = None  # (day number, uptrend?)
+        self._uptrend: bool | None = None  # hysteresis state, None until first evaluated
 
     # ----- lifecycle -------------------------------------------------------------------
 
@@ -78,8 +79,11 @@ class GridBot:
         price = await self.broker.last_price(self.symbol)
         self.last_price = price
         r = self.settings.range
-        candles = await self.broker.daily_candles(self.symbol, r.atr_period + 1)
-        lower, upper = auto_range(price, candles, r.atr_period, r.atr_multiplier, r.min_pct, r.max_pct)
+        if r.mode == "fixed":
+            lower, upper = price * (1 - r.down_pct / 100), price * (1 + r.up_pct / 100)
+        else:
+            candles = await self.broker.daily_candles(self.symbol, r.atr_period + 1)
+            lower, upper = auto_range(price, candles, r.atr_period, r.atr_multiplier, r.min_pct, r.max_pct)
 
         engine = GridEngine.plan(
             self.market, price, lower, upper, self.settings.spacing_pct, budget=self.equity(price)
@@ -219,13 +223,23 @@ class GridBot:
         if self._trend_cache and self._trend_cache[0] == day:
             return self._trend_cache[1]
         candles = await self.broker.daily_candles(self.symbol, trend.sma_days)
-        # Without enough history (a brand-new listing) the filter cannot judge, so it allows trading.
-        ok = len(candles) < trend.sma_days or candles[-1].close > sma_close(candles, trend.sma_days)
+        if len(candles) < trend.sma_days:
+            ok = True  # a brand-new listing: not enough history to judge, so allow trading
+        else:
+            close, sma = candles[-1].close, sma_close(candles, trend.sma_days)
+            band = float(trend.band_pct) / 100
+            if self._uptrend:
+                ok = close >= sma * (1 - band)  # stay up until clearly below the average
+            else:
+                ok = close > sma * (1 + band)  # turn up only when clearly above it
+        self._uptrend = ok
         self._trend_cache = (day, ok)
         return ok
 
     @property
     def stop_price(self) -> Decimal:
+        if self.settings.stop_loss_pct is None:
+            return Decimal(0)  # never stop out
         return self.engine.lower * (1 - self.settings.stop_loss_pct / 100)
 
     @property

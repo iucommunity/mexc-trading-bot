@@ -20,6 +20,11 @@ class Mode(str, Enum):
 class RangeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # atr:   price +/- atr_multiplier x daily ATR, clamped to [min_pct, max_pct]
+    # fixed: from price - down_pct% to price + up_pct% (e.g. a deep accumulation range)
+    mode: Literal["atr", "fixed"] = "atr"
+    down_pct: Decimal = Field(default=Decimal(30), gt=0, lt=100)
+    up_pct: Decimal = Field(default=Decimal(10), gt=0)
     atr_period: int = Field(default=14, ge=2)  # daily candles
     atr_multiplier: Decimal = Field(default=Decimal(3), gt=0)  # half-width = multiplier x ATR
     min_pct: Decimal = Field(default=Decimal(5), gt=0)
@@ -39,6 +44,9 @@ class TrendSettings(BaseModel):
 
     enabled: bool = False
     sma_days: int = Field(default=50, ge=2)
+    # Hysteresis: the trend turns up above SMA x (1 + band) and down below SMA x (1 - band),
+    # so price hovering around the average doesn't flip the grid on and off.
+    band_pct: Decimal = Field(default=Decimal(0), ge=0, lt=50)
     # What to do when the trend turns down while the grid is running:
     #   ignore     - keep trading (the filter only gates starts and restarts)
     #   pause_buys - cancel resting buys, keep sells; rebuild when the trend recovers
@@ -51,8 +59,9 @@ class GridSettings(BaseModel):
 
     spacing_pct: Decimal = Field(default=Decimal(1), gt=0, le=20)
     range: RangeSettings = Field(default_factory=RangeSettings)
-    # Sell everything if price falls this far below the grid's lower bound.
-    stop_loss_pct: Decimal = Field(default=Decimal(5), gt=0, lt=100)
+    # Sell everything if price falls this far below the grid's lower bound (null = never:
+    # hold the coins and wait for price to come back).
+    stop_loss_pct: Decimal | None = Field(default=Decimal(5), gt=0, lt=100)
     # Rebuild the grid around the new price when price breaks above the upper bound.
     trail_up: bool = True
     # After a stop-loss, rebuild automatically after this many hours (null = stay stopped).

@@ -15,7 +15,20 @@ def max_drawdown(equity: np.ndarray) -> float:
     return float(np.max(1 - equity / peak))
 
 
-def compute_metrics(ts_ms: np.ndarray, equity: np.ndarray) -> dict[str, float]:
+def max_underwater_days(ts_ms: np.ndarray, equity: np.ndarray) -> float:
+    """Longest time spent below a previous high, from that high until recovery (or the end)."""
+    peak = np.maximum.accumulate(equity)
+    under = equity < peak * (1 - 1e-9)
+    if not under.any():
+        return 0.0
+    edges = np.diff(np.r_[False, under, False].astype(np.int8))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    # From the last sample at the high (start - 1) to the first sample back at it (end), or the last sample.
+    durations = ts_ms[np.minimum(ends, len(ts_ms) - 1)] - ts_ms[np.maximum(starts - 1, 0)]
+    return float(durations.max() / 86_400_000)
+
+
+def compute_metrics(ts_ms: np.ndarray, equity: np.ndarray, samples_per_day: int = 24) -> dict[str, float]:
     years = (ts_ms[-1] - ts_ms[0]) / YEAR_MS
     growth = equity[-1] / equity[0]
     cagr = growth ** (1 / years) - 1 if years > 0 and growth > 0 else -1.0
@@ -24,7 +37,7 @@ def compute_metrics(ts_ms: np.ndarray, equity: np.ndarray) -> dict[str, float]:
         calmar = cagr / mdd
     else:
         calmar = math.inf if cagr > 0 else 0.0
-    daily = equity[::24]
+    daily = equity[::samples_per_day]
     rets = np.diff(np.log(daily)) if len(daily) > 2 else np.array([0.0])
     sharpe = float(rets.mean() / rets.std() * math.sqrt(365)) if rets.std() > 0 else 0.0
     return {
@@ -33,6 +46,7 @@ def compute_metrics(ts_ms: np.ndarray, equity: np.ndarray) -> dict[str, float]:
         "max_drawdown": mdd,
         "calmar": float(calmar),
         "sharpe": sharpe,
+        "underwater_days": max_underwater_days(ts_ms, equity),
     }
 
 
