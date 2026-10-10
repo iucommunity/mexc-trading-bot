@@ -18,6 +18,27 @@ An automated trading bot for **MEXC spot** markets, written in Python.
 
 ## Setup
 
-```bash
-cp .env.example .env   # then fill in your MEXC API key and secret
+Requires Python 3.11+.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -e ".[dev]"
+
+copy config.example.yaml config.yaml   # bot settings (git-ignored)
+copy .env.example .env                 # API keys (git-ignored)
+
+.\.venv\Scripts\python -m mexcbot check   # verify config, MEXC connectivity and API key
+.\.venv\Scripts\python -m pytest          # run tests
+```
+
+## Project layout
+
+```
+src/mexcbot/
+  cli.py            command-line entry point
+  config.py         YAML settings + .env secrets
+  exchange.py       async MEXC client (ccxt)
+  market.py         tick/lot sizes, minimums, fees, Decimal rounding
+  logging_setup.py  console + rotating file logs
+tests/
 ```

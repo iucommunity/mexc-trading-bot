@@ -1,0 +1,17 @@
+# Copy to config.yaml (git-ignored) and adjust.
+# Secrets (API keys) do NOT go here - they go in .env.
+
+# paper = live market data, simulated orders (no real money)
+# live  = real orders with real funds
+mode: paper
+
+symbols:
+  - BTC/USDT
+  - ETH/USDT
+
+# How often to check prices and order status
+poll_interval_sec: 5
+
+data_dir: data
+log_dir: logs
+log_level: INFO
