@@ -75,6 +75,7 @@ class RunResult:
     round_trips: int = 0
     grid_profit: float = 0.0
     stop_losses: int = 0
+    trend_exits: int = 0
     rebuilds: int = 0
     error: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
@@ -86,15 +87,30 @@ def apply_params(base: GridSettings, params: dict[str, Any]) -> GridSettings:
     for key, value in params.items():
         if key in ("atr_multiplier", "atr_period", "min_pct", "max_pct"):
             overrides.setdefault("range", {})[key] = value
+        elif key == "trend_sma_days":  # None switches the trend filter off
+            overrides.setdefault("trend", {}).update(
+                {"enabled": False} if value is None else {"enabled": True, "sma_days": value}
+            )
+        elif key == "trend_mode":
+            overrides.setdefault("trend", {})["on_downtrend"] = value
         else:
             overrides[key] = value
     return GridSettings.model_validate(_deep_merge(base.model_dump(), overrides))
+
+
+def _next_day(minute: np.ndarray, start: int, end: int) -> int:
+    """Index of the first candle at which a new daily candle has completed (trend re-check)."""
+    now = minute[start - 1, TS] + MINUTE_MS
+    boundary = (now // DAY_MS + 1) * DAY_MS
+    return min(end, int(np.searchsorted(minute[:, TS], boundary - MINUTE_MS)))
 
 
 def _next_event(bot: GridBot, exchange: PaperExchange, minute: np.ndarray, start: int, end: int) -> int:
     """First candle index in [start, end) where the bot could act."""
     if start >= end:
         return end
+    if bot.state is GridState.WAITING:
+        return _next_day(minute, start, end)
     if bot.state is GridState.STOPPED:
         hours = bot.settings.restart_after_stop_hours
         if hours is None:
@@ -106,21 +122,28 @@ def _next_event(bot: GridBot, exchange: PaperExchange, minute: np.ndarray, start
     if bot.pending:
         return min(end, start + SAMPLE_EVERY)  # retry failed orders hourly
 
-    buys = [float(o.price) for o in exchange.orders.values() if o.side is Side.BUY]
-    sells = [float(o.price) for o in exchange.orders.values() if o.side is Side.SELL]
-    max_buy = max(buys, default=-np.inf)
-    min_sell = min(sells, default=np.inf)
-    stop = float(bot.stop_price)
-    trail = float(bot.trail_trigger_price) if bot.settings.trail_up else np.inf
+    # A close below the stop implies a low below it (and a close above the trail trigger a
+    # high above it), so two thresholds cover all four conditions. They can flag a few extra
+    # candles (a wick through the stop that closes above it); step() then simply does nothing.
+    low_trigger = float(bot.stop_price)
+    high_trigger = float(bot.trail_trigger_price) if bot.settings.trail_up else np.inf
+    for o in exchange.orders.values():
+        if o.side is Side.BUY:
+            low_trigger = max(low_trigger, o.price_f)
+        else:
+            high_trigger = min(high_trigger, o.price_f)
+    trend = bot.settings.trend
+    if trend.enabled and trend.on_downtrend != "ignore":
+        end = _next_day(minute, start, end)  # the daily trend re-check is itself an event
 
-    k, chunk = start, 2048
+    k, chunk = start, 64
     while k < end:
         e = min(k + chunk, end)
-        lo, hi, cl = minute[k:e, LOW], minute[k:e, HIGH], minute[k:e, CLOSE]
-        hits = np.flatnonzero((lo < max_buy) | (hi > min_sell) | (cl < stop) | (cl > trail))
-        if hits.size:
-            return k + int(hits[0])
-        k, chunk = e, min(chunk * 2, 1 << 18)
+        hits = (minute[k:e, LOW] < low_trigger) | (minute[k:e, HIGH] > high_trigger)
+        first = int(hits.argmax())
+        if hits[first]:
+            return k + first
+        k, chunk = e, min(chunk * 4, 1 << 18)
     return end
 
 
@@ -142,8 +165,10 @@ async def _simulate(
         else:
             await bot.step()
         j = _next_event(bot, exchange, minute, i + 1, end)
-        lo, hi = np.searchsorted(samples, [i, j])
-        equity[lo:hi] = float(bot.quote) + float(bot.base) * minute[samples[lo:hi], CLOSE]
+        # Holdings are constant on [i, j): fill the hourly samples that fall in it.
+        lo, hi = -(-(i - start) // SAMPLE_EVERY), -(-(j - start) // SAMPLE_EVERY)
+        if hi > lo:
+            equity[lo:hi] = float(bot.quote) + float(bot.base) * minute[samples[lo:hi], CLOSE]
         i = j
     return bot, samples, equity
 
@@ -158,8 +183,9 @@ def run_backtest(
     params: dict[str, Any] | None = None,
 ) -> RunResult:
     minute = history.minute
-    # Wait until enough completed daily candles exist for the ATR range.
-    warmup_ms = int(history.daily[min(settings.range.atr_period, len(history.daily) - 1), TS]) + DAY_MS
+    # Wait until enough completed daily candles exist for the ATR range and trend average.
+    need_days = max(settings.range.atr_period + 1, settings.trend.sma_days if settings.trend.enabled else 0)
+    warmup_ms = int(history.daily[min(need_days - 1, len(history.daily) - 1), TS]) + DAY_MS
     start = int(np.searchsorted(minute[:, TS], max(start_ms, warmup_ms - MINUTE_MS)))
     end = int(np.searchsorted(minute[:, TS], end_ms))
     if end - start < SAMPLE_EVERY * 24:
@@ -189,6 +215,7 @@ def run_backtest(
         round_trips=bot.round_trips if bot else 0,
         grid_profit=float(bot.grid_profit) if bot else 0.0,
         stop_losses=bot.stop_losses if bot else 0,
+        trend_exits=bot.trend_exits if bot else 0,
         rebuilds=bot.rebuilds if bot else 0,
         error=error,
     )

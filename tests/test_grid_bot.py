@@ -3,6 +3,7 @@
 from decimal import Decimal
 
 from conftest import flat_candles, make_market
+from mexcbot.models import Candle
 from mexcbot.broker.paper import PaperExchange
 from mexcbot.config import GridSettings
 from mexcbot.grid.bot import GridBot, GridState
@@ -21,6 +22,7 @@ class ScriptedBroker:
         self.exchange = exchange
         self.price = price
         self.t = 0
+        self.daily_closes: list[float] | None = None  # None -> flat candles at 100
 
     def move(self, price, minutes: int = 1) -> None:
         self.price = D(price)
@@ -42,19 +44,28 @@ class ScriptedBroker:
         return self.price
 
     async def daily_candles(self, symbol, count):
-        return flat_candles(count)  # ATR 2% -> range +/-6% with the default multiplier 3
+        if self.daily_closes is None:
+            return flat_candles(count)  # ATR 2% -> range +/-6% with the default multiplier 3
+        closes = self.daily_closes[-count:]
+        return [Candle(i, c, c + 1, c - 1, c) for i, c in enumerate(closes)]
 
     def now_ms(self):
         return self.t
 
 
-async def started_bot(**settings) -> tuple[GridBot, ScriptedBroker, PaperExchange]:
+async def started_bot(daily_closes=None, **settings) -> tuple[GridBot, ScriptedBroker, PaperExchange]:
     market = make_market()
     exchange = PaperExchange({SYMBOL: market}, {"USDT": BUDGET + RESERVE})
     broker = ScriptedBroker(exchange, D("100.5"))
+    broker.daily_closes = daily_closes
     bot = GridBot(SYMBOL, market, GridSettings(**settings), BUDGET, broker)
     await bot.start()
     return bot, broker, exchange
+
+
+UPTREND = [80 + i * 0.4 for i in range(60)]  # last close ~103.6, well above its 50-day average
+DOWNTREND = UPTREND[::-1]
+DAY_MIN = 24 * 60
 
 
 def assert_books_match(bot: GridBot, exchange: PaperExchange) -> None:
@@ -139,3 +150,67 @@ async def test_trail_up_disabled_keeps_grid():
     broker.move(bot.trail_trigger_price + 5)
     await bot.step()
     assert bot.rebuilds == 0
+
+
+async def test_trend_filter_waits_for_uptrend():
+    bot, broker, exchange = await started_bot(DOWNTREND, trend={"enabled": True, "sma_days": 50})
+    assert bot.state is GridState.WAITING
+    assert exchange.orders == {} and bot.base == 0
+
+    broker.daily_closes = UPTREND
+    await bot.step()  # same day: trend is cached, keep waiting
+    assert bot.state is GridState.WAITING
+    broker.move("100.5", minutes=DAY_MIN)
+    await bot.step()
+    assert bot.state is GridState.RUNNING
+    assert len(exchange.orders) == len(bot.engine.slots)
+
+
+async def test_downtrend_pauses_buys_then_rebuilds_on_recovery():
+    bot, broker, exchange = await started_bot(UPTREND, trend={"enabled": True, "sma_days": 50, "on_downtrend": "pause_buys"})
+    sells_before = sum(1 for o in exchange.orders.values() if o.side is Side.SELL)
+
+    broker.daily_closes = DOWNTREND
+    broker.move("100.5", minutes=DAY_MIN)
+    await bot.step()
+    assert bot.buys_paused
+    assert all(o.side is Side.SELL for o in exchange.orders.values())
+    assert len(exchange.orders) == sells_before
+
+    broker.move("102.9")  # a sell fills; its replacement buy must not be placed while paused
+    await bot.step()
+    assert all(o.side is Side.SELL for o in exchange.orders.values())
+    assert_books_match(bot, exchange)
+
+    broker.daily_closes = UPTREND
+    broker.move("102.9", minutes=DAY_MIN)
+    await bot.step()
+    assert not bot.buys_paused and bot.rebuilds == 1
+    assert any(o.side is Side.BUY for o in exchange.orders.values())
+    assert_books_match(bot, exchange)
+
+
+async def test_downtrend_exit_goes_flat_and_waits():
+    bot, broker, exchange = await started_bot(UPTREND, trend={"enabled": True, "sma_days": 50, "on_downtrend": "exit"})
+    broker.daily_closes = DOWNTREND
+    broker.move("100.5", minutes=DAY_MIN)
+    await bot.step()
+    assert bot.state is GridState.WAITING
+    assert bot.trend_exits == 1
+    assert exchange.orders == {}
+    assert bot.base < make_market().step_size
+    assert_books_match(bot, exchange)
+
+
+async def test_restart_after_stop_respects_trend():
+    bot, broker, _ = await started_bot(
+        UPTREND, restart_after_stop_hours=24, trend={"enabled": True, "sma_days": 50, "on_downtrend": "ignore"}
+    )
+    broker.move(bot.stop_price - 1)
+    await bot.step()
+    assert bot.state is GridState.STOPPED
+
+    broker.daily_closes = DOWNTREND
+    broker.move(90, minutes=DAY_MIN + 60)
+    await bot.step()
+    assert bot.state is GridState.WAITING  # cooldown over, but no uptrend yet

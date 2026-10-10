@@ -21,6 +21,10 @@ grid:
   stop_loss_pct: 5          # sell everything if price drops 5% below the grid's lower bound
   trail_up: true            # re-centre the grid when price breaks above the upper bound
   restart_after_stop_hours: null   # null = stay stopped after a stop-loss until restarted
+  trend:                    # only run the grid while price is above its N-day average
+    enabled: false
+    sma_days: 50
+    on_downtrend: exit      # ignore | pause_buys | exit (sell to USDT, restart when trend recovers)
 
 # Capital is split between pairs by weight.
 pairs:

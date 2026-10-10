@@ -18,3 +18,10 @@ def atr_pct(candles: list[Candle], period: int) -> float:
         for prev, cur in zip(recent, recent[1:])
     ]
     return sum(true_ranges) / period / recent[-1].close
+
+
+def sma_close(candles: list[Candle], period: int) -> float:
+    """Simple moving average of the last `period` closes."""
+    if len(candles) < period:
+        raise ValueError(f"need {period} candles for SMA({period}), got {len(candles)}")
+    return sum(c.close for c in candles[-period:]) / period

@@ -10,7 +10,7 @@ from mexcbot.backtest.data import CLOSE, DAY_MS, History, last_complete_months, 
 from mexcbot.backtest.metrics import compute_metrics, max_drawdown, monthly_returns, score
 from mexcbot.backtest.report import render_report
 from mexcbot.backtest.simulate import apply_params, run_backtest
-from mexcbot.backtest.walkforward import make_folds, param_combos
+from mexcbot.backtest.walkforward import PARAM_GRID, make_folds, objective, param_combos, plateau_scores
 from mexcbot.config import GridSettings
 
 MIN = 60_000
@@ -93,6 +93,25 @@ def test_param_combos_and_apply():
     assert s.spacing_pct == 2 and s.range.atr_multiplier == 4 and s.restart_after_stop_hours is None
 
 
+def test_trend_params_dedupe_and_apply():
+    combos = param_combos({"trend_sma_days": [None, 50], "trend_mode": ["pause_buys", "exit"]})
+    assert len(combos) == 3  # filter off needs no mode variants
+    assert len(param_combos(PARAM_GRID)) == 5 * 4 * 3 * 2 * 5
+    on = apply_params(GridSettings(), {"trend_sma_days": 100, "trend_mode": "exit"})
+    assert on.trend.enabled and on.trend.sma_days == 100 and on.trend.on_downtrend == "exit"
+    assert not apply_params(on, {"trend_sma_days": None}).trend.enabled
+
+
+def test_plateau_prefers_broad_region_over_lucky_peak():
+    grid = {"spacing_pct": [0.5, 1.0, 1.5, 2.0, 2.5]}
+    cagr = {0.5: -0.2, 1.0: 0.50, 1.5: -0.2, 2.0: 0.20, 2.5: 0.20}  # 1.0 is an isolated spike
+    rows = [({"spacing_pct": s}, {"cagr": c, "max_drawdown": 0.1}) for s, c in cagr.items()]
+    scores = dict(zip(cagr, plateau_scores(rows, grid)))
+    assert max(rows, key=lambda r: objective(r[1]))[0]["spacing_pct"] == 1.0  # raw ranking picks the spike
+    assert max(scores, key=scores.get) == 2.5  # plateau ranking picks the stable region
+    assert scores[1.5] < scores[2.0]  # a loser next to the spike doesn't borrow its score
+
+
 def test_sideways_backtest_profits_and_matches_paper_accounting():
     h = synthetic_history(60)
     r = run_backtest(h, make_market(), GridSettings(), 400.0, h.start_ms, h.end_ms)
@@ -117,3 +136,14 @@ def test_report_embeds_data_safely():
     assert "</script><b>" not in html
     assert "<\\/script><b>" in html
     assert not render_report({}, standalone=False).startswith("<!doctype")
+
+
+def test_trend_filter_backtest_avoids_downtrend():
+    h = synthetic_history(200, wave_pct=0.01, drift_per_day=-0.004)  # slow grind down
+    market = make_market()
+    plain = run_backtest(h, market, GridSettings(restart_after_stop_hours=24), 400.0, h.start_ms, h.end_ms)
+    filtered = run_backtest(
+        h, market, GridSettings(restart_after_stop_hours=24, trend={"enabled": True, "sma_days": 50, "on_downtrend": "exit"}),
+        400.0, h.start_ms, h.end_ms,
+    )
+    assert filtered.equity[-1] > plain.equity[-1]

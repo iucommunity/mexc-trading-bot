@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
@@ -32,6 +32,20 @@ class RangeSettings(BaseModel):
         return self
 
 
+class TrendSettings(BaseModel):
+    """Only run the grid while price is above its N-day average."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    sma_days: int = Field(default=50, ge=2)
+    # What to do when the trend turns down while the grid is running:
+    #   ignore     - keep trading (the filter only gates starts and restarts)
+    #   pause_buys - cancel resting buys, keep sells; rebuild when the trend recovers
+    #   exit       - cancel everything and sell to USDT; restart when the trend recovers
+    on_downtrend: Literal["ignore", "pause_buys", "exit"] = "pause_buys"
+
+
 class GridSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -43,6 +57,7 @@ class GridSettings(BaseModel):
     trail_up: bool = True
     # After a stop-loss, rebuild automatically after this many hours (null = stay stopped).
     restart_after_stop_hours: float | None = Field(default=None, gt=0)
+    trend: TrendSettings = Field(default_factory=TrendSettings)
 
 
 class PairConfig(BaseModel):

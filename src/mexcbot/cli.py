@@ -19,6 +19,8 @@ from mexcbot.runner import log_status, run_bots
 
 log = logging.getLogger("mexcbot")
 
+WARMUP_MONTHS = 4  # history loaded before a backtest window (100-day trend average + ATR)
+
 
 async def cmd_check(config_path: str) -> int:
     """Verify config, connectivity, market rules and (if keys are set) account access."""
@@ -115,8 +117,10 @@ def cmd_backtest(config_path: str, months: int, out_dir: str, workers: int | Non
 
     config = load_config(config_path)
     setup_logging(config.log_dir, config.log_level)
-    month_list = last_complete_months(months)
-    download_history(config.symbols, month_list, config.data_dir)
+    # Extra months before the analysis window warm up the ATR range and trend average.
+    history_months = last_complete_months(months + WARMUP_MONTHS)
+    month_list = history_months[WARMUP_MONTHS:]
+    download_history(config.symbols, history_months, config.data_dir)
 
     mexc = ccxt_sync.mexc()
     mexc.load_markets()
@@ -140,7 +144,7 @@ def cmd_backtest(config_path: str, months: int, out_dir: str, workers: int | Non
 
     results = walk_forward(
         config.symbols, markets, {s: config.grid_for(s) for s in config.symbols}, budgets,
-        month_list, config.data_dir, workers=workers, progress=progress,
+        month_list, config.data_dir, workers=workers, progress=progress, history_months=history_months,
     )
     first = markets[config.symbols[0]]
     extra = {
@@ -149,6 +153,8 @@ def cmd_backtest(config_path: str, months: int, out_dir: str, workers: int | Non
             s: {
                 "spacing_pct": float(g.spacing_pct), "atr_multiplier": float(g.range.atr_multiplier),
                 "stop_loss_pct": float(g.stop_loss_pct), "restart_after_stop_hours": g.restart_after_stop_hours,
+                "trend_sma_days": g.trend.sma_days if g.trend.enabled else None,
+                "trend_mode": g.trend.on_downtrend,
             }
             for s, g in ((s, config.grid_for(s)) for s in config.symbols)
         },

@@ -26,6 +26,9 @@ class PaperOrder:
     side: Side
     price: Decimal
     amount: Decimal
+    # Float copy for fast matching. Exchange prices have few significant digits (<15),
+    # so float comparisons order them exactly like the Decimals.
+    price_f: float = 0.0
 
 
 class PaperExchange:
@@ -58,7 +61,7 @@ class PaperExchange:
         self.free[asset] -= needed
         self.locked[asset] += needed
         order_id = f"paper-{next(self._ids)}"
-        self.orders[order_id] = PaperOrder(order_id, symbol, side, price, amount)
+        self.orders[order_id] = PaperOrder(order_id, symbol, side, price, amount, float(price))
         return order_id
 
     def cancel(self, order_id: str) -> None:
@@ -94,13 +97,12 @@ class PaperExchange:
 
     def match(self, symbol: str, low: Decimal, high: Decimal, ts_ms: int) -> list[Fill]:
         """Fill resting orders that price traded through between `low` and `high`."""
-        fills = []
-        for order in list(self.orders.values()):
-            if order.symbol != symbol:
-                continue
-            if (order.side is Side.BUY and low < order.price) or (order.side is Side.SELL and high > order.price):
-                fills.append(self._fill(order, ts_ms))
-        return fills
+        lo, hi = float(low), float(high)
+        hit = [
+            o for o in self.orders.values()
+            if o.symbol == symbol and ((o.side is Side.BUY and lo < o.price_f) or (o.side is Side.SELL and hi > o.price_f))
+        ]
+        return [self._fill(o, ts_ms) for o in hit]
 
     def _fill(self, order: PaperOrder, ts_ms: int) -> Fill:
         del self.orders[order.id]

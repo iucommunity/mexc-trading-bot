@@ -4,6 +4,10 @@ Rolling folds: tune on `train_months`, then evaluate the chosen settings on the 
 `test_months` that the tuning never saw. Stitching the test periods together gives an
 honest out-of-sample (OOS) estimate. A final sweep over the most recent `train_months`
 gives the settings to deploy now.
+
+Settings are chosen by *plateau* score - half a setting's own objective plus half the
+average of its neighbours along the ordered axes - so a setting must be good itself AND
+sit in a good region; a lucky isolated peak (or a loser next to one) ranks lower.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from typing import Any, Callable
 import numpy as np
 
 from mexcbot.backtest.data import History, load_history
-from mexcbot.backtest.metrics import compute_metrics, score
+from mexcbot.backtest.metrics import compute_metrics
 from mexcbot.backtest.simulate import RunResult, apply_params, run_backtest
 from mexcbot.config import GridSettings
 from mexcbot.market import MarketInfo
@@ -31,13 +35,52 @@ PARAM_GRID: dict[str, list] = {
     "spacing_pct": [0.5, 0.75, 1.0, 1.5, 2.0],
     "atr_multiplier": [2, 3, 4, 6],
     "stop_loss_pct": [3, 5, 10],
-    "restart_after_stop_hours": [24, 168, None],  # None = stay stopped
+    "restart_after_stop_hours": [24, None],  # None = stay stopped
+    "trend_sma_days": [None, 50, 100],  # None = no trend filter
+    "trend_mode": ["pause_buys", "exit"],
 }
+# Axes with a natural order; plateau neighbours are one step along each of these.
+ORDERED_AXES = ("spacing_pct", "atr_multiplier", "stop_loss_pct")
 
 
 def param_combos(grid: dict[str, list]) -> list[dict[str, Any]]:
     keys = list(grid)
-    return [dict(zip(keys, values)) for values in itertools.product(*grid.values())]
+    combos = [dict(zip(keys, values)) for values in itertools.product(*grid.values())]
+    if "trend_sma_days" in grid and "trend_mode" in grid:
+        # The trend mode is meaningless with the filter off - keep one copy of those combos.
+        first_mode = grid["trend_mode"][0]
+        combos = [c for c in combos if c["trend_sma_days"] is not None or c["trend_mode"] == first_mode]
+    return combos
+
+
+def objective(m: dict[str, Any]) -> float:
+    """Yearly return per unit of worst drawdown (drawdown floored at 5%, result capped at +/-5)."""
+    return max(-5.0, min(5.0, m["cagr"] / max(m["max_drawdown"], 0.05)))
+
+
+def _key(params: dict[str, Any]) -> tuple:
+    return tuple(sorted(params.items()))
+
+
+def plateau_scores(rows: list[tuple[dict, dict]], grid: dict[str, list]) -> list[float]:
+    """0.5 x own objective + 0.5 x mean objective of the existing one-step neighbours."""
+    by_key = {_key(p): objective(m) for p, m in rows}
+    scores = []
+    for params, m in rows:
+        own = objective(m)
+        values = []
+        for axis in ORDERED_AXES:
+            if axis not in grid or axis not in params:
+                continue
+            levels = grid[axis]
+            i = levels.index(params[axis])
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(levels):
+                    v = by_key.get(_key({**params, axis: levels[j]}))
+                    if v is not None:
+                        values.append(v)
+        scores.append(0.5 * own + 0.5 * (sum(values) / len(values)) if values else own)
+    return scores
 
 
 @dataclass(frozen=True)
@@ -79,6 +122,7 @@ _HISTORY: dict[str, History] = {}
 
 
 def _init_worker(symbols: list[str], months: list[str], data_dir: str) -> None:
+    """Load each symbol's history once per worker process."""
     logging.disable(logging.WARNING)
     for s in symbols:
         _HISTORY[s] = load_history(s, months, Path(data_dir))
@@ -99,7 +143,8 @@ def _run_job(job: Job) -> tuple[Job, dict[str, Any], RunResult | None]:
     settings = apply_params(GridSettings.model_validate(job.base_settings), job.params)
     r = run_backtest(_HISTORY[job.symbol], job.market, settings, job.budget, job.window.start_ms, job.window.end_ms, job.params)
     m = compute_metrics(r.sample_ts, r.equity)
-    m.update(round_trips=r.round_trips, grid_profit=r.grid_profit, stop_losses=r.stop_losses, rebuilds=r.rebuilds, error=r.error)
+    m.update(round_trips=r.round_trips, grid_profit=r.grid_profit, stop_losses=r.stop_losses,
+             trend_exits=r.trend_exits, rebuilds=r.rebuilds, error=r.error)
     return job, m, (r if job.keep_curve else None)
 
 
@@ -129,8 +174,11 @@ def walk_forward(
     grid: dict[str, list] | None = None,
     workers: int | None = None,
     progress: Callable[[int, int], None] | None = None,
+    history_months: list[str] | None = None,
 ) -> dict[str, Any]:
-    combos = param_combos(grid or PARAM_GRID)
+    """`months` is the analysis period; `history_months` (a superset) adds warm-up data before it."""
+    grid = grid or PARAM_GRID
+    combos = param_combos(grid)
     folds = make_folds(months, train_months, test_months)
     full = Window(f"full {months[0]}..{months[-1]}", month_start_ms(months[0]), month_end_ms(months[-1]))
     workers = workers or max(1, (os.cpu_count() or 2) - 1)
@@ -139,7 +187,8 @@ def walk_forward(
         return Job(symbol, markets[symbol], base_settings[symbol].model_dump(mode="json"), params,
                    budgets[symbol], window, keep_curve)
 
-    with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(symbols, months, str(data_dir))) as pool:
+    loaded_months = history_months or months
+    with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(symbols, loaded_months, str(data_dir))) as pool:
         def run_all(jobs: list[Job]) -> list[tuple[Job, dict, RunResult | None]]:
             out = []
             for n, res in enumerate(pool.map(_run_job, jobs, chunksize=4), 1):
@@ -156,7 +205,10 @@ def walk_forward(
             by_window.setdefault((j.window.name, j.symbol), []).append((j.params, m))
 
         def best(window: Window, symbol: str) -> tuple[dict, dict]:
-            return max(by_window[(window.name, symbol)], key=lambda pm: score(pm[1]))
+            rows = by_window[(window.name, symbol)]
+            plateau = plateau_scores(rows, grid)
+            i = max(range(len(rows)), key=lambda k: (plateau[k], objective(rows[k][1])))
+            return rows[i][0], {**rows[i][1], "plateau": plateau[i]}
 
         # 2. Evaluate each fold's winner (and the unchanged defaults) on its unseen test window.
         fold_info, test_jobs = [], []
@@ -189,6 +241,6 @@ def walk_forward(
     final = {s: best(folds[-1][0], s) for s in symbols}
     return {
         "months": months, "folds": fold_info, "oos": oos, "full_sweep": full_sweep,
-        "recommended": {s: final[s][0] for s in symbols}, "grid": grid or PARAM_GRID,
+        "recommended": {s: final[s][0] for s in symbols}, "grid": grid,
         "budgets": budgets, "combos": len(combos),
     }

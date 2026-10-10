@@ -558,8 +558,10 @@ footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule)
 
   // ----- folds table -----------------------------------------------------------------
   const restartLabel = (h) => (h === null || h === undefined ? "stay stopped" : h >= 48 ? `${h / 24} days` : `${h} h`);
+  const trendLabel = (p) => (p.trend_sma_days == null ? "off"
+    : `${p.trend_sma_days}-day, ${p.trend_mode === "exit" ? "exit" : "pause buys"}`);
   (() => {
-    const cols = ["Pair", "Traded blind", "Spacing", "Range", "Stop-loss", "Restart", "Train ratio", "Test return", "Test drawdown", "Round trips", "Stop-losses"];
+    const cols = ["Pair", "Traded blind", "Spacing", "Range", "Stop-loss", "Restart", "Trend filter", "Train score", "Test return", "Test drawdown", "Round trips", "Stop-losses"];
     const thead = el("thead"), hr = el("tr");
     cols.forEach((c) => hr.append(el("th", { scope: "col" }, c)));
     thead.append(hr);
@@ -572,7 +574,8 @@ footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule)
           el("th", { scope: "row" }, s), el("td", {}, period),
           el("td", {}, p.spacing_pct.toFixed(2) + "%"), el("td", {}, "±" + p.atr_multiplier + "× ATR"),
           el("td", {}, p.stop_loss_pct + "%"), el("td", {}, restartLabel(p.restart_after_stop_hours)),
-          el("td", {}, ratio(f.train_metrics.calmar)),
+          el("td", {}, trendLabel(p)),
+          el("td", {}, ratio(f.train_metrics.plateau ?? f.train_metrics.calmar)),
           el("td", { class: "em" }, tm ? pct(tm.total_return) : "—"),
           el("td", {}, tm ? pctAbs(tm.max_drawdown) : "—"),
           el("td", {}, f.test_round_trips != null ? f.test_round_trips.toLocaleString("en-US") : "—"),
@@ -591,7 +594,7 @@ footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule)
   const better = (a, b) => { const ka = scoreKey(a), kb = scoreKey(b); return ka[0] !== kb[0] ? ka[0] > kb[0] : ka[1] > kb[1]; };
   $("land-note").textContent =
     `Whole ${D.months.length}-month period, so these are in-sample numbers. Each cell shows the best return-to-drawdown ratio ` +
-    "across the stop-loss and restart choices for that spacing and range width. A broad area of strong cells is more " +
+    "across the stop-loss, restart and trend-filter choices for that spacing and range width. A broad area of strong cells is more " +
     "trustworthy than one bright cell. The outlined cell is the current default.";
   function renderLandscape() {
     const host = $("landscape");
@@ -629,6 +632,7 @@ footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule)
                 ["--s-tuned", pctAbs(m.max_drawdown), "worst drawdown"],
                 ["--s-tuned", r.params.stop_loss_pct + "%", "stop-loss"],
                 ["--s-tuned", restartLabel(r.params.restart_after_stop_hours), "restart"],
+                ["--s-tuned", trendLabel(r.params), "trend filter"],
               ]);
           };
           cell.addEventListener("pointermove", tipFor);
@@ -674,6 +678,12 @@ footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule)
       line(6, "stop_loss_pct", p.stop_loss_pct);
       line(6, "restart_after_stop_hours", p.restart_after_stop_hours ?? "null",
         p.restart_after_stop_hours == null ? "stay stopped until restarted" : null);
+      line(6, "trend");
+      line(8, "enabled", p.trend_sma_days == null ? "false" : "true");
+      if (p.trend_sma_days != null) {
+        line(8, "sma_days", p.trend_sma_days);
+        line(8, "on_downtrend", p.trend_mode);
+      }
     }
   })();
 
@@ -686,7 +696,9 @@ footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule)
       ["Fills.", " A resting limit order fills only when a candle trades through its price, not when it merely touches it. Orders placed during a candle can fill from the next candle on."],
       ["Costs.", ` Maker fee ${((a.maker_fee ?? 0) * 100).toFixed(2)}%, taker fee ${((a.taker_fee ?? 0.0005) * 100).toFixed(2)}%, and ${((a.slippage ?? 0.0005) * 100).toFixed(2)}% slippage on market orders (buying the starting coins, stop-loss sells).`],
       ["Stops and re-centring.", " Checked on each one-minute close, so a fast crash can sell below the stop price."],
-      ["Walk-forward.", ` ${D.combos} settings per pair, trained on 12 months and tested on the next 6, stepping 6 months at a time. Ranking puts profitable runs first, then sorts by yearly return divided by worst drawdown.`],
+      ["Walk-forward.", ` ${D.combos} settings per pair, trained on 12 months and tested on the next 6, stepping 6 months at a time. ` +
+        "Each setting scores yearly return divided by worst drawdown; the pick maximises half its own score plus half the average of its neighbours (one step of spacing, range or stop-loss), so stable regions beat lucky peaks."],
+      ["Trend filter.", " When on, a grid only starts or restarts while the last daily close is above its moving average, checked once a day. When the trend turns down it either cancels new buys (keeping sells) or sells everything and waits."],
       ["Not modelled.", " Queue position, partial fills, exchange outages, API errors and future fee changes. Past prices do not predict future ones."],
     ];
     for (const [b, rest] of items) { const li = el("li"); li.append(el("b", {}, b), document.createTextNode(rest)); $("method").append(li); }

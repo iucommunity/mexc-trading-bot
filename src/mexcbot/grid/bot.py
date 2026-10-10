@@ -1,4 +1,4 @@
-"""Grid lifecycle for one trading pair: start, react to fills, stop-loss, trail up.
+"""Grid lifecycle for one trading pair: start, react to fills, stop-loss, trail up, trend filter.
 
 Runs against any Broker, so the backtester, paper trader and live trader share this code.
 The bot tracks its own quote/base sub-balance, because the exchange account is shared
@@ -15,16 +15,19 @@ from mexcbot.broker.base import Broker, BrokerError
 from mexcbot.config import GridSettings
 from mexcbot.grid.engine import GridEngine, OrderIntent
 from mexcbot.grid.levels import auto_range
+from mexcbot.indicators import sma_close
 from mexcbot.market import MarketInfo
 from mexcbot.models import Fill, Side
 
 HOUR_MS = 60 * 60 * 1000
+DAY_MS = 24 * HOUR_MS
 
 
 class GridState(str, Enum):
     NEW = "new"
     RUNNING = "running"
-    STOPPED = "stopped"
+    WAITING = "waiting"  # flat in USDT until the trend filter allows a start
+    STOPPED = "stopped"  # after a stop-loss
 
 
 class GridBot:
@@ -46,6 +49,7 @@ class GridBot:
         self.engine: GridEngine | None = None
         self.orders: dict[str, int] = {}  # order id -> slot index
         self.pending: dict[int, OrderIntent] = {}  # orders that failed to place, retried each step
+        self.buys_paused = False
 
         self.initial_budget = budget
         self.quote = budget  # this grid's USDT
@@ -53,13 +57,24 @@ class GridBot:
         self._retired_profit = Decimal(0)  # round-trip profit of engines replaced by rebuilds
         self._retired_round_trips = 0
         self.stop_losses = 0
+        self.trend_exits = 0
         self.rebuilds = 0
         self.stopped_at_ms: int | None = None
         self.last_price: Decimal | None = None
+        self._trend_cache: tuple[int, bool] | None = None  # (day number, uptrend?)
 
     # ----- lifecycle -------------------------------------------------------------------
 
     async def start(self) -> None:
+        if not await self.trend_ok():
+            if self.state is not GridState.WAITING:
+                self.log.info("price is below its %d-day average - waiting for an uptrend", self.settings.trend.sma_days)
+            if self.base > 0:
+                self.last_price = await self.broker.last_price(self.symbol)
+                await self._sell_all_base()
+            self.state = GridState.WAITING
+            return
+
         price = await self.broker.last_price(self.symbol)
         self.last_price = price
         r = self.settings.range
@@ -69,10 +84,11 @@ class GridBot:
         engine = GridEngine.plan(
             self.market, price, lower, upper, self.settings.spacing_pct, budget=self.equity(price)
         )
-        await self._buy_inventory(engine)
+        await self._rebalance_inventory(engine, price)
         self.engine = engine
         self.state = GridState.RUNNING
         self.stopped_at_ms = None
+        self.buys_paused = False
 
         self.log.info(
             "grid started @ %s: %s levels %s..%s, %.2f %s per level, stop-loss below %s",
@@ -83,9 +99,14 @@ class GridBot:
             await self._place(intent)
 
     async def step(self) -> None:
-        """One iteration: process fills, retry failed orders, check breakouts."""
+        """One iteration: process fills, retry failed orders, check breakouts and trend."""
         if self.state is GridState.STOPPED:
             await self._maybe_restart()
+            return
+        if self.state is GridState.WAITING:
+            if await self.trend_ok():
+                self.log.info("price is back above its %d-day average - starting grid", self.settings.trend.sma_days)
+                await self.start()
             return
         if self.state is not GridState.RUNNING:
             return
@@ -101,7 +122,10 @@ class GridBot:
         if price < self.stop_price:
             await self._stop_loss(price)
         elif self.settings.trail_up and price > self.trail_trigger_price:
-            await self._trail_up(price)
+            self.log.info("price %s broke above %s - re-centring grid", price, self.engine.upper)
+            await self._rebuild()
+        else:
+            await self._apply_trend_filter()
 
     # ----- events ----------------------------------------------------------------------
 
@@ -127,20 +151,10 @@ class GridBot:
             "STOP-LOSS: price %s fell below %s - selling all %s",
             price, self.market.round_price(self.stop_price), self.market.base,
         )
-        await self._cancel_all()
-        await self._sell_all_base()
-        self._retire_engine()
+        await self._go_flat()
         self.stop_losses += 1
         self.state = GridState.STOPPED
         self.stopped_at_ms = self.broker.now_ms()
-
-    async def _trail_up(self, price: Decimal) -> None:
-        self.log.info("price %s broke above %s - re-centring grid", price, self.engine.upper)
-        await self._cancel_all()
-        self._retire_engine()
-        self.rebuilds += 1
-        self.state = GridState.NEW  # if start() fails, the runner retries it
-        await self.start()
 
     async def _maybe_restart(self) -> None:
         hours = self.settings.restart_after_stop_hours
@@ -149,10 +163,66 @@ class GridBot:
         if self.broker.now_ms() - self.stopped_at_ms >= hours * HOUR_MS:
             self.log.info("cooldown of %sh after stop-loss elapsed - restarting grid", hours)
             self.rebuilds += 1
-            self.state = GridState.NEW
+            self.state = GridState.NEW  # if start() fails, the runner retries it
             await self.start()
 
+    async def _apply_trend_filter(self) -> None:
+        trend = self.settings.trend
+        if not trend.enabled or trend.on_downtrend == "ignore":
+            return
+        uptrend = await self.trend_ok()
+        if uptrend and self.buys_paused:
+            self.log.info("price is back above its %d-day average - rebuilding grid", trend.sma_days)
+            await self._rebuild()
+        elif not uptrend and not self.buys_paused:
+            if trend.on_downtrend == "exit":
+                self.log.info("price fell below its %d-day average - exiting to %s", trend.sma_days, self.market.quote)
+                await self._go_flat()
+                self.trend_exits += 1
+                self.state = GridState.WAITING
+            else:
+                self.log.info("price fell below its %d-day average - pausing new buys", trend.sma_days)
+                await self._pause_buys()
+
+    async def _pause_buys(self) -> None:
+        for order_id, slot in list(self.orders.items()):
+            if not self.engine.slots[slot].holding_base:  # this slot's resting order is a buy
+                await self.broker.cancel(self.symbol, order_id)
+                del self.orders[order_id]
+        self.pending = {k: v for k, v in self.pending.items() if v.side is Side.SELL}
+        self.buys_paused = True
+
+    async def _rebuild(self) -> None:
+        await self._cancel_all()
+        self._retire_engine()
+        self.rebuilds += 1
+        self.state = GridState.NEW  # if start() fails, the runner retries it
+        await self.start()
+
+    async def _go_flat(self) -> None:
+        await self._cancel_all()
+        await self._sell_all_base()
+        self._retire_engine()
+        self.buys_paused = False
+
     # ----- helpers ---------------------------------------------------------------------
+
+    async def trend_ok(self) -> bool:
+        """True when the trend filter is off, or the last daily close is above its SMA.
+
+        Re-evaluated once per day (daily candles only change at midnight UTC).
+        """
+        trend = self.settings.trend
+        if not trend.enabled:
+            return True
+        day = self.broker.now_ms() // DAY_MS
+        if self._trend_cache and self._trend_cache[0] == day:
+            return self._trend_cache[1]
+        candles = await self.broker.daily_candles(self.symbol, trend.sma_days)
+        # Without enough history (a brand-new listing) the filter cannot judge, so it allows trading.
+        ok = len(candles) < trend.sma_days or candles[-1].close > sma_close(candles, trend.sma_days)
+        self._trend_cache = (day, ok)
+        return ok
 
     @property
     def stop_price(self) -> Decimal:
@@ -181,25 +251,32 @@ class GridBot:
     def summary(self) -> str:
         price = self.last_price or Decimal(0)
         pnl = self.pnl(price)
+        state = self.state.value + (" (buys paused)" if self.buys_paused else "")
         return (
-            f"{self.symbol} [{self.state.value}] price={price} equity={self.equity(price):.2f} "
+            f"{self.symbol} [{state}] price={price} equity={self.equity(price):.2f} "
             f"pnl={pnl:+.2f} ({pnl / self.initial_budget * 100:+.2f}%) grid_profit={self.grid_profit:.2f} "
             f"round_trips={self.round_trips} rebuilds={self.rebuilds} stop_losses={self.stop_losses} "
-            f"open_orders={len(self.orders)}"
+            f"trend_exits={self.trend_exits} open_orders={len(self.orders)}"
         )
 
-    async def _buy_inventory(self, engine: GridEngine) -> None:
+    async def _rebalance_inventory(self, engine: GridEngine, price: Decimal) -> None:
+        """Buy or sell at market so we hold exactly the coins the new grid's sell orders need."""
         needed = engine.base_required - self.base
-        if needed <= 0:
-            engine.assign_initial_inventory(self.last_price)
+        if needed > 0:
+            # MEXC charges the buy fee in the received coin, so buy a bit extra to cover it.
+            gross = needed / (1 - self.market.taker_fee)
+            amount = (gross / self.market.step_size).to_integral_value(ROUND_UP) * self.market.step_size
+            fill = await self.broker.market(self.symbol, Side.BUY, amount)
+            self._apply_fill(fill)
+            engine.assign_initial_inventory(fill.price)
+            self.log.info("bought %s %s inventory @ %s", amount, self.market.base, fill.price)
             return
-        # MEXC charges the buy fee in the received coin, so buy a bit extra to cover it.
-        gross = needed / (1 - self.market.taker_fee)
-        amount = (gross / self.market.step_size).to_integral_value(ROUND_UP) * self.market.step_size
-        fill = await self.broker.market(self.symbol, Side.BUY, amount)
-        self._apply_fill(fill)
-        engine.assign_initial_inventory(fill.price)
-        self.log.info("bought %s %s inventory @ %s", amount, self.market.base, fill.price)
+        excess = self.market.floor_amount(-needed)
+        if excess > 0 and self.market.meets_minimums(price, excess):
+            fill = await self.broker.market(self.symbol, Side.SELL, excess)
+            self._apply_fill(fill)
+            self.log.info("sold %s excess %s @ %s", excess, self.market.base, fill.price)
+        engine.assign_initial_inventory(price)
 
     async def _sell_all_base(self) -> None:
         amount = self.market.floor_amount(self.base)
@@ -210,6 +287,8 @@ class GridBot:
         self.log.info("sold %s %s @ %s", amount, self.market.base, fill.price)
 
     async def _place(self, intent: OrderIntent) -> None:
+        if self.buys_paused and intent.side is Side.BUY:
+            return  # rebuilt from scratch when the trend recovers
         try:
             order_id = await self.broker.place_limit(self.symbol, intent.side, intent.price, intent.amount)
         except BrokerError as e:

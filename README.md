@@ -48,6 +48,7 @@ operation, and MEXC spot maker fees are 0%.
 | `grid.stop_loss_pct` | 5 | Sell everything if price falls 5% below the range |
 | `grid.trail_up` | true | Re-centre the grid when price breaks above the range |
 | `grid.restart_after_stop_hours` | null | Stay stopped after a stop-loss until restarted |
+| `grid.trend.*` | off, 50-day, exit | Only run while price is above its N-day average; exit or pause buys below it |
 
 **Where it makes money:** sideways, choppy markets. **Where it loses:** strong downtrends,
 where it accumulates coins on the way down until the stop-loss sells them at a loss.
@@ -65,19 +66,26 @@ via a backtest `Broker`. History comes from Binance's public archive (MEXC keeps
 data); the report shows how closely it matches MEXC prices (median difference under 0.01%).
 
 Walk-forward: every parameter combination is tuned on 12 months, then tested on the following 6
-unseen months, rolling forward. Ranking is profitable-first, then annual return ÷ worst drawdown.
+unseen months, rolling forward. Each setting scores annual return ÷ worst drawdown, and the pick
+maximises half its own score plus half its neighbours' average, so stable regions beat lucky peaks.
 
-**Findings so far (2026-10-10, Oct 2024 – Sep 2026 out of sample, $1,000 incl. reserve):**
+**Findings (2026-10-10, Oct 2024 – Sep 2026 out of sample, $1,000 incl. reserve):**
 
 | | Total | Per year | Worst drawdown |
 |---|---|---|---|
-| Walk-forward tuned | +7.9% | +3.9% | 26.8% |
-| Current defaults | +5.8% | +2.9% | 14.5% |
+| Run 1: walk-forward tuned, no trend filter | +7.9% | +3.9% | 26.8% |
+| Run 2: walk-forward tuned, with trend filter | +24.7% | +11.7% | 13.1% |
+| Defaults without trend filter | +5.8% | +2.9% | 14.5% |
+| Fixed 1% / ±3×ATR / 5% stop / 24h restart / 50-day exit ¹ | +47.8% | +21.6% | 9.9% |
 | Buy & hold | +13.7% | +6.6% | 53.3% |
 
-Tuned settings did not generalise (they changed every fold and often failed in the next period).
-Auto-restarting after a stop-loss was the main source of drawdowns; staying stopped cut median
-drawdown from 33–52% to ~15%.
+¹ Not fully blind: the 50-day exit rule was chosen using the whole 3 years. Across all 120
+combinations of the other settings, it raised the median 3-year return and roughly halved the
+median drawdown on both pairs, and every filtered run was profitable.
+
+Run 1 showed the cost of restarting grids into downtrends. The trend filter (grid only while price
+is above its 50-day average, cash otherwise) fixed most of it. Results barely change between 1% and
+2% spacing, a sign of a robust setting rather than a tuned spike.
 
 ## Project layout
 
