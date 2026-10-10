@@ -253,3 +253,24 @@ async def test_trend_hysteresis_band():
     broker.daily_closes = [100.0] * 49 + [97.0]  # 3% below: clearly down
     broker.move("100.5", minutes=DAY_MIN)
     assert not await bot.trend_ok()
+
+
+async def test_add_capital_rebuilds_running_grid_with_bigger_orders():
+    bot, broker, exchange = await started_bot()
+    old_per_level = bot.engine.quote_per_slot
+    pnl_before = bot.pnl(broker.price)
+    exchange.free["USDT"] += D(1200)  # the user's new money arrives in the account
+    await bot.add_capital(D(1200))
+    assert bot.initial_budget == BUDGET + 1200
+    assert bot.engine.quote_per_slot > old_per_level * D("2.4")  # 2.5x capital, minus rebuild costs
+    assert bot.rebuilds == 1
+    assert len(exchange.orders) == len(bot.engine.slots)
+    assert abs(bot.pnl(broker.price) - pnl_before) < D("2")  # new money is not profit (only rebuild costs)
+    assert_books_match(bot, exchange)  # the new 1200 is now part of the bot's own USDT
+
+
+async def test_add_capital_while_waiting_only_raises_budget():
+    bot, broker, exchange = await started_bot(DOWNTREND, trend={"enabled": True, "sma_days": 50})
+    assert bot.state is GridState.WAITING
+    await bot.add_capital(D(100))
+    assert bot.state is GridState.WAITING and bot.quote == BUDGET + 100 and exchange.orders == {}

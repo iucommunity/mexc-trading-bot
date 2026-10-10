@@ -75,21 +75,29 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             broker = PaperBroker(client, paper_exchange)
 
         bots = []
+        top_ups: dict[str, Decimal] = {}
         for symbol in config.symbols:
             bot = GridBot(symbol, markets[symbol], config.grid_for(symbol), config.budget_for(symbol), broker)
             saved = store.load_bot(symbol)
             if saved:
                 bot.restore(saved)
                 log.info("%s: resumed saved state (%s, %d open orders)", symbol, bot.state.value, len(bot.orders))
-                if bot.initial_budget != config.budget_for(symbol):
-                    log.warning("%s: config budget %s differs from the running grid's %s; keeping the running one",
-                                symbol, config.budget_for(symbol), bot.initial_budget)
+                extra = config.budget_for(symbol) - bot.initial_budget
+                if extra > 0:
+                    top_ups[symbol] = extra
+                elif extra < 0:
+                    log.warning("%s: config budget %s is below the running grid's %s; lowering capital is not "
+                                "automatic - keeping the running budget", symbol, config.budget_for(symbol),
+                                bot.initial_budget)
             if live:
                 broker.track(symbol, bot.orders)
             bots.append(bot)
 
         if live:
-            await preflight_live(bots, broker, client)
+            await preflight_live(bots, broker, client, sum(top_ups.values(), Decimal(0)))
+        for bot in bots:
+            if bot.symbol in top_ups:
+                log.info(await bot.add_capital(top_ups[bot.symbol]))
 
         reserve = config.capital_usdt - sum(config.budget_for(s) for s in config.symbols)
         lock = asyncio.Lock()
@@ -159,13 +167,19 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 await bridge.client.close()
 
 
-async def preflight_live(bots: list[GridBot], broker: LiveBroker, client: MexcClient) -> None:
-    """Refuse to start live trading on an account that can't fund the grids."""
-    balances = await client.fetch_balances()
-    needed = sum(b.initial_budget for b in bots if b.state is GridState.NEW and b.engine is None and b.base == 0)
-    free_usdt = balances.get("USDT", Decimal(0))
-    if needed > free_usdt:
-        raise ConfigError(f"live trading needs {needed:.2f} USDT for new grids but the account has {free_usdt:.2f}")
+async def preflight_live(bots: list[GridBot], broker: LiveBroker, client: MexcClient, top_up: Decimal) -> None:
+    """Refuse to start live trading on an account that can't fund the grids.
+
+    All USDT the grids already hold (free or locked in their orders) is part of the
+    account total, so total USDT must cover it plus any new capital.
+    """
+    balances = await client.fetch_balances()  # totals: free + locked
+    needed = sum(b.quote for b in bots) + top_up
+    total_usdt = balances.get("USDT", Decimal(0))
+    if needed > total_usdt:
+        raise ConfigError(f"the grids need {needed:.2f} USDT (including {top_up:.2f} new capital) "
+                          f"but the account holds {total_usdt:.2f}")
+    free_usdt = total_usdt
     for b in bots:
         held = balances.get(b.market.base, Decimal(0))
         if b.base > held:
@@ -174,7 +188,8 @@ async def preflight_live(bots: list[GridBot], broker: LiveBroker, client: MexcCl
         orphans = await broker.orphan_orders(b.symbol)
         if orphans:
             log.warning("%s: %d untracked bot orders on the exchange will be cancelled", b.symbol, len(orphans))
-    log.info("live pre-flight OK: %.2f USDT free, %.2f needed for new grids", free_usdt, needed)
+    log.info("live pre-flight OK: account holds %.2f USDT, grids need %.2f (new capital %.2f)",
+             free_usdt, needed, top_up)
 
 
 async def run_bots(

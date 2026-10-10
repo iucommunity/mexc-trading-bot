@@ -253,6 +253,19 @@ class GridBot:
         self._event("halted", f"kill switch: all orders cancelled, sold to {self.market.quote}", logging.WARNING)
         return f"{self.symbol}: stopped, {self.quote:.2f} {self.market.quote} (dust {self.base} {self.market.base})"
 
+    async def add_capital(self, amount: Decimal) -> str:
+        """Give this grid more USDT. A running grid is rebuilt around the current price so
+        the new money is used straight away; otherwise it is used at the next start."""
+        if amount <= 0:
+            raise ValueError("amount must be positive")
+        self.initial_budget += amount
+        self.quote += amount
+        self._event("capital_added", f"capital increased by {amount:.2f} {self.market.quote} "
+                                     f"to {self.initial_budget:.2f}")
+        if self.state is GridState.RUNNING:
+            await self._rebuild()
+        return f"{self.symbol}: budget now {self.initial_budget:.2f} {self.market.quote}"
+
     def resume(self) -> str:
         """Allow trading again; the grid is rebuilt on the next cycle (if the trend allows)."""
         if self.state not in (GridState.PAUSED, GridState.STOPPED):
