@@ -67,7 +67,7 @@ it `/start`, run `mexcbot telegram-setup` to get your chat id, and add `TELEGRAM
 `scripts\install-review-task.ps1`) sends a Telegram report:
 
 - the week's result in USDT with deposits excluded, and whether it was a normal week by the
-  strategy's 2018–2026 history (normal week −3.8% to +4.1%)
+  strategy's 2018–2026 history (normal week −4.3% to +4.9%)
 - live vs a **simulated twin**: a paper copy of each grid, started from the live grid's exact
   state, run on the same prices and given the same top-ups and commands. A gap means real
   fills differ from the backtest model
@@ -107,7 +107,7 @@ operation, and MEXC spot maker fees are 0%.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `capital_usdt` / `reserve_pct` | 1000 / 20% | Budget the bot may use; the reserve stays as untouched USDT |
+| `capital_usdt` / `reserve_pct` | 1000 / 0% | Budget the bot may use; an optional reserve stays as idle USDT |
 | `pairs` | BTC/USDT 50, ETH/USDT 50 | Capital split by weight |
 | `grid.spacing_pct` | 1.0 | Distance between levels |
 | `grid.range.*` | ±3×daily ATR, clamped to 5–25% | Auto range, sized to current volatility |

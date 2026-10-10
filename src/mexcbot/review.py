@@ -15,10 +15,10 @@ from mexcbot.config import BotConfig
 from mexcbot.store import StateStore
 
 DAY_MS = 86_400_000
-# 5th-95th percentile results of this exact strategy (G1, BTC+ETH, incl. 20% reserve),
+# 5th-95th percentile results of this exact strategy (G1, BTC+ETH grids, no reserve),
 # from the 2018-2026 backtests in research/ (454 weeks, 113 four-week periods).
-WEEK_RANGE = (Decimal("-0.0376"), Decimal("0.0405"))
-FOUR_WEEK_RANGE = (Decimal("-0.0578"), Decimal("0.1264"))
+WEEK_RANGE = (Decimal("-0.0434"), Decimal("0.0488"))
+FOUR_WEEK_RANGE = (Decimal("-0.0649"), Decimal("0.1530"))
 # Capital ladder agreed with the user, and the days each step must have run first.
 CAPITAL_LADDER = [(Decimal(500), 7), (Decimal(1000), 14), (Decimal(2000), 14)]
 MAX_TRACKING_GAP = Decimal("0.015")  # live vs twin, as a share of capital

@@ -99,8 +99,9 @@ class BotConfig(BaseModel):
     mode: Mode = Mode.PAPER
     # Total USDT the bot may use - not necessarily your whole account balance.
     capital_usdt: Decimal = Field(gt=0)
-    # Percentage of capital kept as untouched USDT.
-    reserve_pct: Decimal = Field(default=Decimal(20), ge=0, lt=100)
+    # Percentage of capital kept as untouched USDT. The grids never draw on it, so it only
+    # lowers how much is invested; keep spare USDT outside the bot instead (default 0).
+    reserve_pct: Decimal = Field(default=Decimal(0), ge=0, lt=100)
     grid: GridSettings = Field(default_factory=GridSettings)
     pairs: dict[str, PairConfig] = Field(min_length=1)
     poll_interval_sec: float = Field(default=5.0, gt=0)

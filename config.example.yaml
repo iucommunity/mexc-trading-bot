@@ -7,8 +7,9 @@ mode: paper
 
 # Total USDT the bot may use (not necessarily your whole account balance).
 capital_usdt: 1000
-# Kept as untouched USDT - a buffer for re-centring the grid and bad days.
-reserve_pct: 20
+# Share of capital kept as idle USDT. The grids never use it, so it only lowers how much
+# is invested - to risk less, lower capital_usdt instead. (The research used 20%.)
+reserve_pct: 0
 
 # Grid settings shared by all pairs (each pair can override them below).
 # Defaults chosen from the 2026-10-10 walk-forward backtest (see README "Backtesting").
