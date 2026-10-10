@@ -191,3 +191,39 @@ def fetch_mexc_minutes(symbol: str, days: int) -> list[list]:
         rows += batch
         since = batch[-1][0] + 60_000
     return rows
+
+
+FUNDING_URL = "https://data.binance.vision/data/futures/um/monthly/fundingRate/{pair}/{pair}-fundingRate-{month}.zip"
+
+
+def download_funding(symbol: str, months: list[str], data_dir: Path) -> None:
+    """Perpetual-futures funding rates (Binance archive, from Jan 2020), cached per month."""
+    pair = archive_pair(symbol)
+    for month in months:
+        path = data_dir / "funding" / pair / f"{month}.npy"
+        if path.exists():
+            continue
+        url = FUNDING_URL.format(pair=pair, month=month)
+        try:
+            blob = _fetch(url)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            arr = np.empty((0, 2))  # before the perpetual was listed
+        else:
+            if hashlib.sha256(blob).hexdigest() != _fetch(url + ".CHECKSUM").decode().split()[0]:
+                raise IOError(f"checksum mismatch for {url}")
+            with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+                text = zf.read(zf.namelist()[0]).decode("utf-8")
+            rows = [line.split(",") for line in text.strip().splitlines() if line[:1].isdigit()]
+            arr = np.array([[float(r[0]), float(r[-1])] for r in rows]).reshape(-1, 2)  # calc_time, rate
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, arr)
+
+
+def load_funding(symbol: str, months: list[str], data_dir: Path) -> np.ndarray:
+    """[timestamp_ms, funding_rate] rows; a positive rate means longs pay shorts."""
+    pair_dir = data_dir / "funding" / archive_pair(symbol)
+    parts = [np.load(pair_dir / f"{m}.npy") for m in months if (pair_dir / f"{m}.npy").exists()]
+    arr = np.concatenate([p for p in parts if len(p)]) if parts else np.empty((0, 2))
+    return arr[np.argsort(arr[:, 0])]

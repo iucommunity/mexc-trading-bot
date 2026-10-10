@@ -26,6 +26,7 @@ from mexcbot.models import Candle, Side
 
 MINUTE_MS = 60_000
 SAMPLE_EVERY = 60  # equity sampled hourly
+STATE_CODES = {GridState.NEW: 0, GridState.RUNNING: 1, GridState.WAITING: 2, GridState.STOPPED: 3, GridState.PAUSED: 4}
 
 
 class BacktestBroker:
@@ -81,6 +82,7 @@ class RunResult:
     stop_losses: int = 0
     trend_exits: int = 0
     rebuilds: int = 0
+    states: np.ndarray | None = None  # bot state per equity sample (STATE_CODES)
     error: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -164,6 +166,7 @@ async def _simulate(
     minute = history.minute
     samples = np.arange(start, end, SAMPLE_EVERY)
     equity = np.full(len(samples), float(budget))
+    states = np.zeros(len(samples), dtype=np.int8)
 
     i = start
     while i < end:
@@ -177,8 +180,9 @@ async def _simulate(
         lo, hi = -(-(i - start) // SAMPLE_EVERY), -(-(j - start) // SAMPLE_EVERY)
         if hi > lo:
             equity[lo:hi] = float(bot.quote) + float(bot.base) * minute[samples[lo:hi], CLOSE]
+            states[lo:hi] = STATE_CODES[bot.state]
         i = j
-    return bot, samples, equity
+    return bot, samples, equity, states
 
 
 def run_backtest(
@@ -202,7 +206,7 @@ def run_backtest(
     logging.getLogger("grid").setLevel(logging.ERROR)  # thousands of fills and stops - keep quiet
     error = None
     try:
-        bot, samples, equity = asyncio.run(
+        bot, samples, equity, states = asyncio.run(
             _simulate(history, market, settings, to_decimal(budget), start, end)
         )
     except GridError as e:
@@ -210,6 +214,7 @@ def run_backtest(
         error = str(e)
         samples = np.arange(start, end, SAMPLE_EVERY)
         equity = np.full(len(samples), float(budget))
+        states = np.zeros(len(samples), dtype=np.int8)
         bot = None
 
     closes = minute[samples, CLOSE]
@@ -226,4 +231,5 @@ def run_backtest(
         trend_exits=bot.trend_exits if bot else 0,
         rebuilds=bot.rebuilds if bot else 0,
         error=error,
+        states=states,
     )
