@@ -7,7 +7,8 @@ An automated trading bot for **MEXC spot** markets, written in Python.
 
 ## Status
 
-🚧 In development.
+Live on MEXC since 2026-10-10 with 200 USDT: G1 grid + 50-day trend filter on BTC/USDT and
+ETH/USDT (see `research/` for how this design was chosen and tested).
 
 ## Principles
 
