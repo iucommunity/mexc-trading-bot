@@ -36,6 +36,11 @@ pairs:
     # grid:                 # example per-pair override
     #   spacing_pct: 1.2
 
+# Telegram alerts and phone commands (token and chat id go in .env)
+telegram:
+  enabled: true
+  daily_summary_utc_hour: 7
+
 # How often to check prices and order status
 poll_interval_sec: 5
 # How often to log a status summary

@@ -48,6 +48,20 @@ copy .env.example .env                 # API keys (git-ignored)
   are left alone. Sells never exceed the coins the bot itself bought.
 - **Live pre-flight.** Live mode refuses to start new grids if free USDT is below their budget.
 
+**Telegram** (optional): alerts for important events (grid started, stop-loss, trend exit,
+uptrend resumed, orders cancelled outside the bot, restarts) plus a daily summary, and phone
+commands from your chat only:
+
+| Command | Effect |
+|---|---|
+| `/status` | equity, profit and each pair's state |
+| `/pause` | cancel all orders, keep the coins |
+| `/resume` | rebuild the grids after `/pause` or `/stop` |
+| `/stop` | kill switch: cancel all orders, sell the bot's coins to USDT, no automatic restart |
+
+Setup: create a bot with @BotFather, put its token in `.env` as `TELEGRAM_BOT_TOKEN`, send
+it `/start`, run `mexcbot telegram-setup` to get your chat id, and add `TELEGRAM_CHAT_ID`.
+
 **Run 24/7 on Windows** (starts at boot, restarts after crashes, no login needed), from an
 elevated PowerShell in the repo folder:
 
@@ -59,7 +73,8 @@ elevated PowerShell in the repo folder:
 Going live, in order:
 1. Create a MEXC API key with **spot trading only**, withdrawals **disabled**, IP-whitelisted
    to this server. Put it in `.env`.
-2. `mexcbot check` confirms the key and shows balances.
+2. `mexcbot check` confirms the key and shows balances; `mexcbot live-selftest` places one
+   tiny order 20% below market (it cannot fill) and cancels it, to prove the order path.
 3. Set `mode: live` and a small `capital_usdt` in `config.yaml`.
 4. `mexcbot run --confirm-live`.
 
@@ -134,6 +149,7 @@ src/mexcbot/
     paper.py        simulated exchange (conservative fills, MEXC fee model)
     live.py         real MEXC orders: client ids, fill polling, orphan sweep, exact fees
   store.py          SQLite state, trade journal, events, equity history
+  notify/telegram.py  Telegram alerts, daily summary and phone commands
   backtest/
     data.py         history download (checksummed), daily resampling, MEXC parity check
     simulate.py     replays 1m candles through GridBot, skipping idle candles

@@ -27,7 +27,8 @@ class GridState(str, Enum):
     NEW = "new"
     RUNNING = "running"
     WAITING = "waiting"  # flat in USDT until the trend filter allows a start
-    STOPPED = "stopped"  # after a stop-loss
+    STOPPED = "stopped"  # after a stop-loss, or the manual kill switch
+    PAUSED = "paused"  # orders cancelled by hand, coins kept; waits for resume
 
 
 class GridBot:
@@ -60,6 +61,7 @@ class GridBot:
         self.trend_exits = 0
         self.rebuilds = 0
         self.stopped_at_ms: int | None = None
+        self.manual_stop = False  # set by the kill switch: no automatic restart until resume
         self.last_price: Decimal | None = None
         self._trend_cache: tuple[int, bool] | None = None  # (day number, uptrend?)
         self._uptrend: bool | None = None  # hysteresis state, None until first evaluated
@@ -171,7 +173,7 @@ class GridBot:
 
     async def _maybe_restart(self) -> None:
         hours = self.settings.restart_after_stop_hours
-        if hours is None or self.stopped_at_ms is None:
+        if self.manual_stop or hours is None or self.stopped_at_ms is None:
             return
         if self.broker.now_ms() - self.stopped_at_ms >= hours * HOUR_MS:
             self.log.info("cooldown of %sh after stop-loss elapsed - restarting grid", hours)
@@ -221,6 +223,45 @@ class GridBot:
         self._retire_engine()
         self.buys_paused = False
 
+    # ----- manual controls (Telegram commands) -------------------------------------------
+
+    async def pause(self) -> str:
+        """Cancel this grid's orders but keep its coins. Nothing trades until resume()."""
+        if self.state is GridState.PAUSED:
+            return f"{self.symbol}: already paused"
+        await self._cancel_all()
+        if self.engine:
+            self._retire_engine()
+        self.buys_paused = False
+        self.state = GridState.PAUSED
+        self._event("paused", f"paused by command: orders cancelled, holding {self.base} {self.market.base}")
+        return f"{self.symbol}: paused, holding {self.base} {self.market.base} and {self.quote:.2f} {self.market.quote}"
+
+    async def halt(self) -> str:
+        """Kill switch: cancel all orders and sell this grid's coins to USDT; stay stopped."""
+        if self.engine or self.orders:
+            await self._cancel_all()
+        if self.base > 0:
+            self.last_price = await self.broker.last_price(self.symbol)
+            await self._sell_all_base()
+        if self.engine:
+            self._retire_engine()
+        self.buys_paused = False
+        self.manual_stop = True
+        self.state = GridState.STOPPED
+        self.stopped_at_ms = self.broker.now_ms()
+        self._event("halted", f"kill switch: all orders cancelled, sold to {self.market.quote}", logging.WARNING)
+        return f"{self.symbol}: stopped, {self.quote:.2f} {self.market.quote} (dust {self.base} {self.market.base})"
+
+    def resume(self) -> str:
+        """Allow trading again; the grid is rebuilt on the next cycle (if the trend allows)."""
+        if self.state not in (GridState.PAUSED, GridState.STOPPED):
+            return f"{self.symbol}: already {self.state.value}"
+        self.manual_stop = False
+        self.state = GridState.NEW
+        self._event("resumed", "resumed by command: rebuilding the grid")
+        return f"{self.symbol}: resuming, the grid is rebuilt on the next cycle"
+
     # ----- persistence -----------------------------------------------------------------
 
     def to_dict(self) -> dict:
@@ -239,6 +280,7 @@ class GridBot:
             "trend_exits": self.trend_exits,
             "rebuilds": self.rebuilds,
             "stopped_at_ms": self.stopped_at_ms,
+            "manual_stop": self.manual_stop,
             "last_price": str(self.last_price) if self.last_price is not None else None,
             "uptrend": self._uptrend,
         }
@@ -262,6 +304,7 @@ class GridBot:
         self.trend_exits = data["trend_exits"]
         self.rebuilds = data["rebuilds"]
         self.stopped_at_ms = data["stopped_at_ms"]
+        self.manual_stop = data.get("manual_stop", False)  # absent in snapshots from older versions
         self.last_price = Decimal(data["last_price"]) if data["last_price"] is not None else None
         self._uptrend = data["uptrend"]
         if self.state is GridState.RUNNING and self.engine is None:
@@ -327,7 +370,7 @@ class GridBot:
     def summary(self) -> str:
         price = self.last_price or Decimal(0)
         pnl = self.pnl(price)
-        state = self.state.value + (" (buys paused)" if self.buys_paused else "")
+        state = self.state.value + (" (buys paused)" if self.buys_paused else "") + (" (manual)" if self.manual_stop else "")
         return (
             f"{self.symbol} [{state}] price={price} equity={self.equity(price):.2f} "
             f"pnl={pnl:+.2f} ({pnl / self.initial_budget * 100:+.2f}%) grid_profit={self.grid_profit:.2f} "

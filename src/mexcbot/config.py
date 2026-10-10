@@ -69,6 +69,13 @@ class GridSettings(BaseModel):
     trend: TrendSettings = Field(default_factory=TrendSettings)
 
 
+class TelegramSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True  # needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env
+    daily_summary_utc_hour: int = Field(default=7, ge=0, le=23)
+
+
 class PairConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -98,6 +105,7 @@ class BotConfig(BaseModel):
     pairs: dict[str, PairConfig] = Field(min_length=1)
     poll_interval_sec: float = Field(default=5.0, gt=0)
     status_interval_min: float = Field(default=60.0, gt=0)
+    telegram: TelegramSettings = Field(default_factory=TelegramSettings)
     data_dir: Path = Path("data")
     log_dir: Path = Path("logs")
     log_level: str = "INFO"
@@ -133,6 +141,12 @@ class Secrets(BaseSettings):
 
     mexc_api_key: SecretStr | None = None
     mexc_api_secret: SecretStr | None = None
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_id: str | None = None
+
+    @property
+    def has_telegram(self) -> bool:
+        return bool(self.telegram_bot_token and self.telegram_bot_token.get_secret_value() and self.telegram_chat_id)
 
     @property
     def has_exchange_keys(self) -> bool:

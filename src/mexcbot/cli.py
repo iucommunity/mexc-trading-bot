@@ -74,6 +74,79 @@ async def cmd_run(config_path: str, confirm_live: bool) -> int:
     return 0
 
 
+async def cmd_telegram_setup() -> int:
+    """Find your chat id and send a test message."""
+    from mexcbot.notify.telegram import TelegramClient, TelegramError
+
+    secrets = Secrets()
+    if not secrets.telegram_bot_token or not secrets.telegram_bot_token.get_secret_value():
+        print("Set TELEGRAM_BOT_TOKEN in .env (create a bot with @BotFather), send /start to it, then run this again.")
+        return 2
+    client = TelegramClient(secrets.telegram_bot_token.get_secret_value())
+    try:
+        me = await client.call("getMe")
+        print(f"Bot: @{me['username']}")
+        chats = {}
+        for update in await client.get_updates(None, timeout=0):
+            chat = (update.get("message") or {}).get("chat") or {}
+            if chat:
+                chats[str(chat["id"])] = chat.get("username") or chat.get("first_name") or ""
+        if not chats:
+            print(f"No messages yet. Open Telegram, send /start to @{me['username']}, then run this again.")
+        for chat_id, name in chats.items():
+            print(f"Chat id {chat_id} ({name}) -> put TELEGRAM_CHAT_ID={chat_id} in .env")
+        if secrets.telegram_chat_id:
+            await client.send_message(secrets.telegram_chat_id, "mexcbot is connected. Send /help for commands.")
+            print(f"Test message sent to chat {secrets.telegram_chat_id}.")
+    except TelegramError as e:
+        print(f"Telegram error: {e}")
+        return 1
+    finally:
+        await client.close()
+    return 0
+
+
+async def cmd_live_selftest(config_path: str) -> int:
+    """Check the live order path with one tiny order that cannot fill, then cancel it."""
+    from decimal import Decimal
+
+    from mexcbot.broker.live import CLIENT_ID_PREFIX, LiveBroker
+    from mexcbot.models import Side
+
+    config = load_config(config_path)
+    secrets = Secrets()
+    if not secrets.has_exchange_keys:
+        raise ConfigError("live-selftest needs MEXC_API_KEY and MEXC_API_SECRET in .env")
+    setup_logging(config.log_dir, config.log_level)
+    symbol = config.symbols[0]
+    async with MexcClient(secrets) as client:
+        markets = await client.load_markets(config.symbols)
+        m = markets[symbol]
+        balances = await client.fetch_balances()
+        print(f"1. API key works. Free USDT: {balances.get('USDT', 0)}")
+        price = await client.fetch_last_price(symbol)
+        buy_price = m.round_price(price * Decimal("0.8"), "down")
+        amount = m.floor_amount(Decimal("6") / buy_price)
+        broker = LiveBroker(client)
+        order_id = None
+        try:
+            order_id = await broker.place_limit(symbol, Side.BUY, buy_price, amount)
+            print(f"2. Placed test buy {amount} {m.base} @ {buy_price} (20% below market {price}): order {order_id}")
+            open_orders = {o["id"]: o for o in await client.exchange.fetch_open_orders(symbol)}
+            ok = order_id in open_orders and str(open_orders[order_id].get("clientOrderId", "")).startswith(CLIENT_ID_PREFIX)
+            print(f"3. Order visible with bot client id: {'yes' if ok else 'NO'}")
+            test_id, order_id = order_id, None
+            fill = await broker.cancel(symbol, test_id)
+            still_open = any(o["id"] == test_id for o in await client.exchange.fetch_open_orders(symbol))
+            print(f"4. Cancelled: {'yes' if not still_open and fill is None else 'NO'}")
+            print("SELF-TEST PASSED" if ok and fill is None and not still_open else "SELF-TEST FAILED")
+            return 0 if ok and fill is None and not still_open else 1
+        finally:
+            if order_id:  # something failed after placing: never leave the test order behind
+                await broker.cancel(symbol, order_id)
+                print("   (test order cancelled during clean-up)")
+
+
 def cmd_status(config_path: str) -> int:
     """Summarise the saved state without contacting the exchange."""
     from datetime import datetime, timezone
@@ -227,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="run the grid bot (resumes saved state)")
     run.add_argument("--confirm-live", action="store_true", help="required when mode is 'live'")
     sub.add_parser("status", help="show the saved bot state and recent activity")
+    sub.add_parser("telegram-setup", help="find your Telegram chat id and send a test message")
+    sub.add_parser("live-selftest", help="place and cancel one tiny unfillable order on MEXC")
     dl = sub.add_parser("download-data", help="download 1-minute history for backtesting")
     dl.add_argument("--months", type=int, default=36)
     bt = sub.add_parser("backtest", help="walk-forward backtest + HTML report")
@@ -252,7 +327,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
 
-    coro = cmd_check(args.config) if args.command == "check" else cmd_run(args.config, args.confirm_live)
+    coro = {
+        "check": lambda: cmd_check(args.config),
+        "run": lambda: cmd_run(args.config, args.confirm_live),
+        "telegram-setup": cmd_telegram_setup,
+        "live-selftest": lambda: cmd_live_selftest(args.config),
+    }[args.command]()
     try:
         # aiodns (used by ccxt/aiohttp) needs a selector loop on Windows.
         return asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
