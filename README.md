@@ -117,7 +117,7 @@ operation, and MEXC spot maker fees are 0%.
 | Setting | Default | Meaning |
 |---|---|---|
 | `capital_usdt` / `reserve_pct` | 1000 / 0% | Budget the bot may use; an optional reserve stays as idle USDT |
-| `pairs` | BTC/USDT 50, ETH/USDT 50 | Capital split by weight |
+| `pairs` | BTC/USDT 50, ETH/USDT 50 | Capital split by weight; or a fixed `budget_usdt`, `adopt_coins` to hand over coins you hold, and per-pair `grid` / `short` overrides |
 | `grid.spacing_pct` | 1.0 | Distance between levels |
 | `grid.range.*` | ±3×daily ATR, clamped to 5–25% | Auto range, sized to current volatility |
 | `grid.stop_loss_pct` | 5 | Sell everything if price falls 5% below the range |

@@ -36,6 +36,12 @@ pairs:
     weight: 50
     # grid:                 # example per-pair override
     #   spacing_pct: 1.2
+  # A pair can have a fixed USDT budget instead of a weight (it then doesn't grow when
+  # capital_usdt is raised), take over coins you already hold, and override short settings:
+  # ENA/USDT:
+  #   budget_usdt: 500
+  #   adopt_coins: 8000       # handed to the grid once, at its first start; the bot may sell them
+  #   short: {size: 0.25, stop_pct: 15}
 
 # Short side: while a coin's grid waits in USDT (price below its 50-day average), short the
 # coin's USDT perpetual on MEXC futures with part of that USDT; closed when the trend recovers.
@@ -44,6 +50,7 @@ short:
   enabled: false
   size: 0.5        # short notional as a share of the coin's grid equity
   leverage: 1      # isolated margin
+  stop_pct: null   # close a short at once if price rises this % above entry (null = daily trend rule only)
 
 # Telegram alerts and phone commands (token and chat id go in .env)
 telegram:
