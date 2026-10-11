@@ -57,6 +57,11 @@ telegram:
   enabled: true
   daily_summary_utc_hour: 7
 
+# Optional target split of the bot's value. The weekly review proposes capital steps toward it:
+# first growing only weighted pairs until fixed-budget pairs are at their share, then all pairs.
+# capital_plan:
+#   target_split: {ENA/USDT: 40, BTC/USDT: 30, ETH/USDT: 30}
+
 # How often to check prices and order status
 poll_interval_sec: 5
 # How often to log a status summary

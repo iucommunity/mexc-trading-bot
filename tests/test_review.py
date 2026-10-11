@@ -106,3 +106,45 @@ async def test_seeded_twin_behaves_like_the_live_grid():
         await twin.step()
     assert twin.round_trips == live.round_trips > 0
     assert twin.quote == live.quote and twin.base == live.base
+
+
+def plan_config() -> BotConfig:
+    return BotConfig.model_validate({
+        "mode": "live", "capital_usdt": 1000,
+        "pairs": {"BTC/USDT": {"weight": 50}, "ETH/USDT": {"weight": 50}, "ENA/USDT": {"budget_usdt": 500}},
+        "capital_plan": {"target_split": {"ENA/USDT": 40, "BTC/USDT": 30, "ETH/USDT": 30}},
+    })
+
+
+def save_values(store, btc, eth, ena):
+    for symbol, value in (("BTC/USDT", btc), ("ETH/USDT", eth), ("ENA/USDT", ena)):
+        store.save({symbol: {"quote": str(value), "base": "0", "last_price": "1"}})
+
+
+def test_plan_phase_one_grows_only_btc_and_eth(store):
+    from mexcbot.review import plan_step
+    save_values(store, 250, 250, 2400)
+    text = plan_step(plan_config(), store, D(500))
+    assert "ENA 83%" in text and "target ENA 40% / " not in text  # order follows the config
+    assert "Phase 1" in text and "BTC/ETH by about 3100 USDT" in text and "next step +500 USDT" in text
+
+
+def test_plan_phase_one_last_step_is_capped_at_the_gap(store):
+    from mexcbot.review import plan_step
+    save_values(store, 1000, 1000, 2400)  # needs 6000 in total: gap 1600, less than a 2000 doubling
+    assert "next step +1600 USDT" in plan_step(plan_config(), store, D(2000))
+    save_values(store, 1700, 1700, 2400)  # gap 200: the step is only what's missing
+    assert "next step +200 USDT" in plan_step(plan_config(), store, D(3400))
+
+
+def test_plan_phase_two_when_target_reached(store):
+    from mexcbot.review import plan_step
+    save_values(store, 1800, 1800, 2400)
+    text = plan_step(plan_config(), store, D(3600))
+    assert "Phase 2" in text and "ENA 40%" in text
+
+
+def test_plan_rejects_unknown_pairs():
+    with pytest.raises(Exception, match="target_split"):
+        BotConfig.model_validate({"capital_usdt": 100, "pairs": {"BTC/USDT": {"weight": 1}},
+                                  "capital_plan": {"target_split": {"DOGE/USDT": 50}}})

@@ -79,8 +79,52 @@ def describe_range(pct: Decimal, band: tuple[Decimal, Decimal]) -> str:
     return "within the normal range"
 
 
-def capital_step(store: StateStore, now_ms: int, change: Change | None) -> str:
-    """Next step on the capital ladder, which covers the weighted pairs (BTC/ETH) only."""
+def coin_values(config: BotConfig, store: StateStore) -> dict[str, Decimal]:
+    """Current value of each coin's grid plus its short, from the saved live state."""
+    values = {}
+    for symbol in config.symbols:
+        bot = store.load_bot(symbol)
+        if not bot:
+            continue
+        price = Decimal(bot["last_price"] or 0)
+        value = Decimal(bot["quote"]) + Decimal(bot["base"]) * price
+        short = store.load_bot("short:" + symbol)
+        if short and short["state"] != "flat":
+            mark = Decimal(short["last_mark"] or short["entry"])
+            value += (Decimal(short["margin_in"]) - Decimal(short["open_fee"])
+                      + short["contracts"] * Decimal(short["contract_size"]) * (Decimal(short["entry"]) - mark))
+        values[symbol] = value
+    return values
+
+
+def plan_step(config: BotConfig, store: StateStore, growth: Decimal) -> str | None:
+    """Where the target split stands and how much the next step adds (None without a plan)."""
+    target = config.capital_plan.target_split
+    values = coin_values(config, store)
+    if not target or set(values) != set(config.symbols):
+        return None
+    total_target = sum(target.values())
+    total_value = sum(values.values())
+    now = " / ".join(f"{s.split('/')[0]} {values[s] / total_value:.0%}" for s in config.symbols)
+    goal = " / ".join(f"{s.split('/')[0]} {target.get(s, 0) / total_target:.0%}" for s in config.symbols)
+    fixed = [s for s, p in config.pairs.items() if p.budget_usdt is not None]
+    weighted = [s for s in config.symbols if s not in fixed]
+    # Phase 1: value the weighted pairs need so every fixed pair is at (or below) its target share
+    needed_total = max((values[s] / (target.get(s, 0) / total_target) for s in fixed if target.get(s)), default=Decimal(0))
+    gap = needed_total - total_value
+    if fixed and gap > total_value * Decimal("0.02"):
+        step = min(growth, gap)  # at most doubling the growing pairs per step
+        step = (step / 50).quantize(Decimal(1)) * 50 or Decimal(50)
+        return (f"Split now {now} (target {goal}). Phase 1: grow {'/'.join(s.split('/')[0] for s in weighted)} "
+                f"by about {gap:.0f} USDT in total to reach the target; next step +{step:.0f} USDT "
+                f"(capital_usdt {config.capital_usdt:.0f} -> {config.capital_usdt + step:.0f}).")
+    step = (total_value * Decimal("0.25") / 50).quantize(Decimal(1)) * 50
+    return (f"Split now {now} (target {goal}). Phase 2: target reached - next step grows all pairs together "
+            f"by about {step:.0f} USDT in the target split (switch fixed budgets to weights; tell Claude).")
+
+
+def capital_step(store: StateStore, now_ms: int, change: Change | None, config: BotConfig | None = None) -> str:
+    """Next capital step for the weighted pairs (BTC/ETH), with its safety criteria."""
     entries = ((store.load_value("growth_capital_history") or store.load_value("capital_history") or {})
                .get("entries", []))
     if not entries:
@@ -89,6 +133,7 @@ def capital_step(store: StateStore, now_ms: int, change: Change | None) -> str:
     next_steps = [c for c, _ in CAPITAL_LADDER if c > current] + [None]
     target = next_steps[0]
     wait_days = next((d for c, d in CAPITAL_LADDER if c >= current), 14)
+    plan = plan_step(config, store, current) if config else None
     days = (now_ms - since) / DAY_MS
     checks = [e for e in (store.load_value("books_checks") or {}).get("entries", []) if e[0] >= since]
     reasons = []
@@ -101,10 +146,13 @@ def capital_step(store: StateStore, now_ms: int, change: Change | None) -> str:
     if change and change.twin_pct is not None and abs(change.live_pct - change.twin_pct) > MAX_TRACKING_GAP:
         reasons.append(f"live and twin differ by {abs(change.live_pct - change.twin_pct):.1%}")
     step = f"{target:.0f} USDT" if target else "your full USDT balance (final step)"
+    head = f"BTC/ETH capital: {current:.0f} USDT."
+    if plan:
+        head += f"\n{plan}"
+        step = "the step above"
     if reasons:
-        return f"BTC/ETH capital: {current:.0f} USDT. Next step ({step}) when: " + "; ".join(reasons) + "."
-    return (f"BTC/ETH capital: {current:.0f} USDT. Criteria for the next step ({step}) are MET. "
-            "Tell Claude if you want to raise it.")
+        return f"{head}\nNext step ({step}) when: " + "; ".join(reasons) + "."
+    return f"{head}\nCriteria for the next step ({step}) are MET. Tell Claude if you want to take it."
 
 
 def build_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 7,
@@ -165,7 +213,7 @@ def build_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 
     if settings_lines:
         lines.append("Settings check (last 12 months):")
         lines += [f"  {line}" for line in settings_lines]
-    lines.append(capital_step(store, now_ms, week))
+    lines.append(capital_step(store, now_ms, week, config))
     return "\n".join(lines)
 
 

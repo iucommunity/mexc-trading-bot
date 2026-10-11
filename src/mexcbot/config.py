@@ -90,6 +90,16 @@ class TelegramSettings(BaseModel):
     daily_summary_utc_hour: int = Field(default=7, ge=0, le=23)
 
 
+class CapitalPlan(BaseModel):
+    """Target split of the bot's value across pairs, used by the weekly review to propose
+    capital steps. Phase 1: grow only the weighted pairs until no fixed-budget pair is above
+    its target. Phase 2: grow all pairs together in the target proportions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_split: dict[str, Decimal] = Field(default_factory=dict)  # e.g. {ENA/USDT: 40, BTC/USDT: 30}
+
+
 class PairConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -135,6 +145,7 @@ class BotConfig(BaseModel):
     status_interval_min: float = Field(default=60.0, gt=0)
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
     short: ShortSettings = Field(default_factory=ShortSettings)
+    capital_plan: CapitalPlan = Field(default_factory=CapitalPlan)
     data_dir: Path = Path("data")
     log_dir: Path = Path("logs")
     log_level: str = "INFO"
@@ -146,6 +157,9 @@ class BotConfig(BaseModel):
                 raise ValueError(f"{symbol}: only */USDT pairs are supported (capital is in USDT)")
             self.grid_for(symbol)  # validate per-pair overrides early
             self.short_for(symbol)
+        for symbol, share in self.capital_plan.target_split.items():
+            if symbol not in self.pairs or share <= 0:
+                raise ValueError(f"capital_plan.target_split: {symbol} must be a configured pair with a share > 0")
         fixed = sum((p.budget_usdt for p in self.pairs.values() if p.budget_usdt), Decimal(0))
         if fixed > self.tradable:
             raise ValueError(f"fixed budgets ({fixed}) exceed the tradable capital ({self.tradable})")
