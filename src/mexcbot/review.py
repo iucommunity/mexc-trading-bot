@@ -43,6 +43,7 @@ class Change:
     twin_pnl: Decimal | None
     capital: Decimal
     deposits: Decimal
+    realized: Decimal | None = None  # part of live_pnl that was locked in during the period
 
     @property
     def live_pct(self) -> Decimal:
@@ -73,7 +74,10 @@ def change_between(store: StateStore, start_ms: int, end_ms: int) -> Change | No
     twin = None
     if "twin_total" in d0 and "twin_total" in d1:
         twin = Decimal(d1["twin_total"]) - Decimal(d0["twin_total"]) - deposits
-    return Change(t0, t1, live, twin, capital_at(entries, t1), deposits)
+    realized = None
+    if "realized" in d0 and "realized" in d1:
+        realized = Decimal(d1["realized"]) - Decimal(d0["realized"])
+    return Change(t0, t1, live, twin, capital_at(entries, t1), deposits, realized)
 
 
 def round_trips(state: dict | None) -> int:
@@ -296,6 +300,8 @@ def review_text(r: Review) -> str:
         w = r.week
         lines.append(f"Result: {w.live_pnl:+.2f} USDT ({w.live_pct:+.2%}) on {w.capital:.0f} capital"
                      + (f", deposits {w.deposits:+.0f} excluded" if w.deposits else ""))
+        if w.realized is not None:
+            lines.append(f"  realized {w.realized:+.2f} USDT, unrealized {w.live_pnl - w.realized:+.2f} USDT")
         lines.append(f"  vs history: {describe_range(w.live_pct, WEEK_RANGE)} "
                      f"(normal week {WEEK_RANGE[0]:+.1%} to {WEEK_RANGE[1]:+.1%})")
         if w.twin_pnl is not None:
@@ -342,6 +348,9 @@ def review_html(r: Review) -> str:
     if r.week:
         w = r.week
         block = [row("Week", signed(w.live_pnl), pct(w.live_pct))]
+        if w.realized is not None:
+            block.append(row("Realized", signed(w.realized), "locked in"))
+            block.append(row("Unrealized", signed(w.live_pnl - w.realized), "open"))
         if w.twin_pnl is not None:
             block.append(row("Twin", signed(w.twin_pnl), pct(w.twin_pct)))
         if r.total and r.total.start_ms < w.start_ms:
@@ -374,7 +383,7 @@ def review_html(r: Review) -> str:
             block.append(f"{coin:<6}{state:>14}")
     opened, closed = r.events.get("short_opened", 0), r.events.get("short_closed", 0)
     if opened or closed:
-        block.append(row("Shorts", f"{opened} / {closed}", "open/closed"))
+        block.append(f"{'Shorts':<10}{opened} opened, {closed} closed")
     for kind, short_label, _ in EVENT_LABELS:
         if r.events.get(kind):
             block.append(row(short_label, str(r.events[kind])))
@@ -410,8 +419,8 @@ def review_html(r: Review) -> str:
         block = [row("Growing", usdt(st.current), "BTC+ETH")]
         p = st.plan
         if p:
-            block.append(f"{'Now':<9}" + "  ".join(f"{c} {s:.0%}" for c, s in p.now))
-            block.append(f"{'Target':<9}" + "  ".join(f"{c} {s:.0%}" for c, s in p.goal))
+            block.append(f"{'Now':<8}" + "  ".join(f"{c} {s:.0%}" for c, s in p.now))
+            block.append(f"{'Target':<8}" + "  ".join(f"{c} {s:.0%}" for c, s in p.goal))
             if p.phase == 1:
                 block.append(row("To go", usdt(p.gap), "USDT"))
                 block.append(row("Next step", f"+{p.step:,.0f}", "USDT"))

@@ -36,16 +36,20 @@ def price(x: Decimal | None) -> str:
 
 
 def row(label: str, value: str, extra: str = "") -> str:
-    return f"{label:<9}{value:>12}" + (f"  {extra}" if extra else "")
+    return f"{label:<10}{value:>12}" + (f"  {extra}" if extra else "")
 
 
 def status_html(title: str, mode: str, start: Decimal, total: Decimal, twin_total: Decimal | None,
                 coins: list[dict]) -> str:
-    """coins: dicts with symbol, state, value, budget, price, round_trips, orders, flags,
-    and optional short = {contracts, entry, unrealized}."""
+    """coins: dicts with symbol, state, value, budget, price, round_trips, orders, flags, pnl,
+    realized, unrealized, and optional short = {contracts, entry}."""
+    realized = sum((c["realized"] for c in coins), Decimal(0))
+    unrealized = sum((c["unrealized"] for c in coins), Decimal(0))
     lines = [f"<b>📊 {escape(title)} · {escape(mode.upper())}</b>", "<pre>",
              row("Equity", usdt(total), "USDT"),
              row("Profit", signed(total - start), pct(total / start - 1) if start else ""),
+             row("Realized", signed(realized), "locked in"),
+             row("Unrealized", signed(unrealized), "open"),
              row("Started", usdt(start), "USDT")]
     if twin_total is not None:
         lines.append(row("Twin", usdt(twin_total), signed(twin_total - start)))
@@ -54,15 +58,17 @@ def status_html(title: str, mode: str, start: Decimal, total: Decimal, twin_tota
         state = c["state"]
         note = STATE_TEXT.get(state, state) + "".join(f" · {f}" for f in c.get("flags", []))
         lines.append(f"<b>{STATE_ICON.get(state, '•')} {escape(c['symbol'])}</b>  <i>{escape(note)}</i>")
-        block = [row("Value", usdt(c["value"]), pct(c["value"] / c["budget"] - 1) if c["budget"] else ""),
+        block = [row("Value", usdt(c["value"]), "USDT"),
+                 row("P/L", signed(c["pnl"]), pct(c["pnl"] / c["budget"]) if c["budget"] else ""),
+                 row("Realized", signed(c["realized"])),
+                 row("Unrealized", signed(c["unrealized"])),
                  row("Price", price(c["price"]))]
         if state == "running":
-            block.append(row("Trades", f"{c['round_trips']:,}", "round trips"))
+            block.append(row("Trips", f"{c['round_trips']:,}", "completed"))
             block.append(row("Orders", f"{c['orders']:,}", "open"))
         if c.get("short"):
             s = c["short"]
             block.append(row("Short", f"{s['contracts']} ctr", f"@ {price(s['entry'])}"))
-            block.append(row("Short P/L", signed(s["unrealized"]), "USDT"))
         lines.append("<pre>" + "\n".join(block) + "</pre>")
     return "\n".join(lines)
 

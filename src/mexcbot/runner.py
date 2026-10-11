@@ -57,6 +57,14 @@ def coin_equity(bot: GridBot, sleeves: dict[str, ShortSleeve]) -> Decimal:
     return bot.equity(bot.last_price or Decimal(0)) + (sleeve.equity() if sleeve else 0)
 
 
+def pnl_parts(bot: GridBot, sleeves: dict[str, ShortSleeve]) -> tuple[Decimal, Decimal, Decimal]:
+    """(total, realized, unrealized) P/L of a coin; realized + unrealized == total by construction."""
+    sleeve = sleeves.get(bot.symbol)
+    total = coin_equity(bot, sleeves) - bot.initial_budget
+    unrealized = bot.unrealized(bot.last_price or Decimal(0)) + (sleeve.unrealized() if sleeve else 0)
+    return total, total - unrealized, unrealized
+
+
 def status_message(title: str, bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = (),
                    sleeves: dict[str, ShortSleeve] | None = None,
                    twin_sleeves: dict[str, ShortSleeve] | None = None) -> str:
@@ -68,13 +76,13 @@ def status_message(title: str, bots: list[GridBot], reserve: Decimal, mode: Mode
     coins = []
     for b in bots:
         flags = (["buys paused"] if b.buys_paused else []) + (["manual stop"] if b.manual_stop else [])
+        pnl, realized, unrealized = pnl_parts(b, sleeves)
         coin = {"symbol": b.symbol, "state": b.state.value, "value": coin_equity(b, sleeves),
                 "budget": b.initial_budget, "price": b.last_price, "round_trips": b.round_trips,
-                "orders": len(b.orders), "flags": flags}
+                "orders": len(b.orders), "flags": flags, "pnl": pnl, "realized": realized, "unrealized": unrealized}
         sleeve = sleeves.get(b.symbol)
         if sleeve and sleeve.state is not SleeveState.FLAT:
-            coin["short"] = {"contracts": sleeve.contracts, "entry": sleeve.entry,
-                             "unrealized": sleeve.equity() - sleeve.margin_in}
+            coin["short"] = {"contracts": sleeve.contracts, "entry": sleeve.entry}
             coin["flags"].append("short open")
         coins.append(coin)
     return status_html(title, mode.value, start, total, twin_total, coins)
@@ -261,6 +269,9 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             total = sum(Decimal(v) for v in detail.values()) + reserve
             if twins:
                 detail["twin_total"] = str(sum(coin_equity(t, twin_sleeves) for t in twins) + reserve)
+            parts = [pnl_parts(b, sleeves) for b in bots]
+            detail["realized"] = str(sum((p[1] for p in parts), Decimal(0)))
+            detail["unrealized"] = str(sum((p[2] for p in parts), Decimal(0)))
             store.record_equity(int(time.time() * 1000), str(total), detail)
 
         async def handle_command(command: str) -> str:
@@ -301,6 +312,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 if now.hour == config.telegram.daily_summary_utc_hour and last.get("date") != now.date().isoformat():
                     trips = sum(b.round_trips for b in bots)
                     total_now = sum(coin_equity(b, sleeves) for b in bots) + reserve
+                    realized_now = sum((pnl_parts(b, sleeves)[1] for b in bots), Decimal(0))
                     now_ms = int(time.time() * 1000)
                     text = status_message("Daily summary", bots, reserve, config.mode, twins, sleeves, twin_sleeves) + "\n"
                     if last:
@@ -309,6 +321,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                             added = capital_at(entries, now_ms) - capital_at(entries, last["ts"])
                             day = total_now - Decimal(last["equity"]) - added
                             text += f"\n📆 Today: <b>{signed(day)} USDT</b> ({pct(day / total_now)})"
+                            if "realized" in last:
+                                text += f" · locked in {signed(realized_now - Decimal(last['realized']))}"
                         text += f"\n🔁 {trips - last['round_trips']:,} round trips since yesterday"
                     if live:
                         async with lock:  # never check in the middle of a trading step
@@ -326,7 +340,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                                  + "\n".join(html_escape(p) for p in problems))
                     bridge.notify(text, html=True)
                     store.save({}, {"last_summary": {"date": now.date().isoformat(), "round_trips": trips,
-                                                     "equity": str(total_now), "ts": now_ms}})
+                                                     "equity": str(total_now), "ts": now_ms,
+                                                     "realized": str(realized_now)}})
                 await asyncio.sleep(60)
 
         record_equity()  # baseline at every start, so reviews have a starting value

@@ -184,3 +184,15 @@ async def test_adopt_refuses_coins_that_are_not_free():
     before = bot.base
     await adopt_coins(bot, D(4), client, None)
     assert bot.base == before + 4
+
+
+async def test_short_unrealized_tracks_the_mark():
+    bot, broker, futures, sleeve = await waiting_grid_with_sleeve()
+    await sleeve.after_grid_step()
+    assert sleeve.unrealized() == 0
+    broker.move(str(sleeve.entry * D("0.9")))
+    await sleeve.before_grid_step()
+    expected = sleeve.contracts * SIZE * (sleeve.entry - sleeve.last_mark)
+    assert sleeve.unrealized() == expected > 0
+    await sleeve.close("test")
+    assert sleeve.unrealized() == 0 and sleeve.realized > 0

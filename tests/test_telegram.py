@@ -159,20 +159,23 @@ def test_status_layout_is_aligned_and_escaped():
     from mexcbot.notify.format import price, status_html
     coins = [
         {"symbol": "BTC/USDT", "state": "running", "value": D("251.25"), "budget": D(250), "price": D("83865.33"),
-         "round_trips": 0, "orders": 14, "flags": []},
+         "round_trips": 0, "orders": 14, "flags": [], "pnl": D("1.25"), "realized": D("-0.05"), "unrealized": D("1.30")},
         {"symbol": "ENA/USDT", "state": "running", "value": D("2443.26"), "budget": D("2398.07"), "price": D("0.23318"),
-         "round_trips": 8, "orders": 51, "flags": []},
+         "round_trips": 8, "orders": 51, "flags": [], "pnl": D("45.19"), "realized": D("19.06"), "unrealized": D("26.13")},
         {"symbol": "ETH/USDT", "state": "waiting", "value": D("248.79"), "budget": D(250), "price": D("2535.71"),
-         "round_trips": 0, "orders": 0, "flags": ["short open"],
-         "short": {"contracts": 4, "entry": D("2506.1"), "unrealized": D("-1.21")}},
+         "round_trips": 0, "orders": 0, "flags": ["short open"], "pnl": D("-1.21"), "realized": D("-0.08"),
+         "unrealized": D("-1.13"), "short": {"contracts": 4, "entry": D("2506.1")}},
     ]
     text = status_html("MEXC Bot", "live", D("2898.07"), D("2943.30"), D("2942.71"), coins)
     assert text.index("ENA/USDT") < text.index("BTC/USDT") < text.index("ETH/USDT")  # largest first
     assert "2,943.30" in text and "+45.23" in text and "83,865.33" in text and "0.23318" in text
     assert "🟡 ETH/USDT" in text and "waiting (downtrend) · short open" in text and "4 ctr" in text
-    assert "Trades" not in text.split("ETH/USDT")[1]  # waiting coins don't list grid trades
+    assert "Trips" not in text.split("ETH/USDT")[1]  # waiting coins don't list grid trades
+    assert "+18.93" in text and "+26.30" in text  # realized / unrealized totals
+    assert "+19.06" in text and "+26.13" in text  # and per coin
     for line in text.splitlines():
-        if not line.startswith("<"):
-            assert len(line) <= 34, line  # fits a phone screen without wrapping
+        visible = line.replace("<pre>", "").replace("</pre>", "")
+        if not line.startswith("<b>") and not line.startswith("<i>"):
+            assert len(visible) <= 34, visible  # fits a phone screen without wrapping
     assert price(D("0.0000123")) == "0.000012" and price(D("2.5")) == "2.5"
     assert "&lt;" in status_html("a<b", "live", D(1), D(1), None, [])

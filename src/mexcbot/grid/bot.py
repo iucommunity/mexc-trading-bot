@@ -392,6 +392,12 @@ class GridBot:
     def pnl(self, price: Decimal) -> Decimal:
         return self.equity(price) - self.initial_budget
 
+    def unrealized(self, price: Decimal) -> Decimal:
+        """Paper result of the coins the grid holds now: their value minus what they cost."""
+        if not self.engine:
+            return Decimal(0)
+        return sum((s.sell_amount * price - s.cost for s in self.engine.slots if s.holding_base), Decimal(0))
+
     def summary(self) -> str:
         price = self.last_price or Decimal(0)
         pnl = self.pnl(price)

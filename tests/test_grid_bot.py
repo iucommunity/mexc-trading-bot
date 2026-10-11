@@ -302,3 +302,19 @@ async def test_adopted_value_is_remembered():
     del data["adopted_value"]  # older snapshot
     fresh.restore(data)
     assert fresh.adopted_value == 0
+
+
+async def test_realized_plus_unrealized_equals_total_pnl():
+    bot, broker, exchange = await started_bot()
+    for price in ("98.2", "102.9", "99.1", "104.2"):
+        broker.move(price)
+        await bot.step()
+    price = broker.price
+    pnl, unrealized = bot.pnl(price), bot.unrealized(price)
+    realized = pnl - unrealized
+    assert bot.round_trips > 0 and realized > 0  # round trips are locked in
+    held = sum(s.sell_amount for s in bot.engine.slots if s.holding_base)
+    assert abs(held - bot.base) < D("0.0001")  # every coin held belongs to a slot with a known cost
+    broker.move("80")  # crash through the stop-loss: everything is sold
+    await bot.step()
+    assert bot.unrealized(broker.price) == 0 and bot.pnl(broker.price) < realized  # the loss is now realized

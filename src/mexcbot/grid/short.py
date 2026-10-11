@@ -181,6 +181,12 @@ class ShortSleeve:
         mark = self.last_mark or self.entry
         return self.margin_in - self.open_fee + self.contracts * self.contract_size * (self.entry - mark)
 
+    def unrealized(self) -> Decimal:
+        """Paper result of the open short at the last mark price (fees are already realized)."""
+        if self.state is SleeveState.FLAT:
+            return Decimal(0)
+        return self.contracts * self.contract_size * (self.entry - (self.last_mark or self.entry))
+
     def summary(self) -> str:
         if self.state is SleeveState.FLAT:
             return f"short: none (closed shorts {self.trades}, total {self.realized:+.2f} USDT)"
