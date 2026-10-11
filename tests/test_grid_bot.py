@@ -289,3 +289,16 @@ async def test_adopted_coins_fund_the_grid_and_only_the_excess_is_sold():
     assert 0 < held < 20  # sold the part the grid doesn't need as inventory
     assert held >= bot.engine.base_required
     assert exchange.total("USDT") == bot.quote and exchange.total("BTC") == bot.base
+
+
+async def test_adopted_value_is_remembered():
+    bot, _, _ = await started_bot()
+    bot.adopt(D(2), D(100))
+    assert bot.adopted_value == D(200)
+    data = bot.to_dict()
+    fresh, _, _ = await started_bot()
+    fresh.restore(data)
+    assert fresh.adopted_value == D(200)
+    del data["adopted_value"]  # older snapshot
+    fresh.restore(data)
+    assert fresh.adopted_value == 0

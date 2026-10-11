@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from html import escape as html_escape
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Callable
@@ -24,6 +25,7 @@ from mexcbot.exchange import MexcClient
 from mexcbot.grid.bot import GridBot, GridState
 from mexcbot.grid.engine import GridError
 from mexcbot.grid.short import ShortSleeve, SleeveState
+from mexcbot.notify.format import event_html, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
 from mexcbot.store import StateStore
@@ -52,6 +54,29 @@ def coin_equity(bot: GridBot, sleeves: dict[str, ShortSleeve]) -> Decimal:
     """Grid equity plus whatever the coin's short would hand back now."""
     sleeve = sleeves.get(bot.symbol)
     return bot.equity(bot.last_price or Decimal(0)) + (sleeve.equity() if sleeve else 0)
+
+
+def status_message(title: str, bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = (),
+                   sleeves: dict[str, ShortSleeve] | None = None,
+                   twin_sleeves: dict[str, ShortSleeve] | None = None) -> str:
+    """The organised (HTML) status for Telegram."""
+    sleeves, twin_sleeves = sleeves or {}, twin_sleeves or {}
+    start = sum(b.initial_budget for b in bots) + reserve
+    total = sum(coin_equity(b, sleeves) for b in bots) + reserve
+    twin_total = sum(coin_equity(t, twin_sleeves) for t in twins) + reserve if twins else None
+    coins = []
+    for b in bots:
+        flags = (["buys paused"] if b.buys_paused else []) + (["manual stop"] if b.manual_stop else [])
+        coin = {"symbol": b.symbol, "state": b.state.value, "value": coin_equity(b, sleeves),
+                "budget": b.initial_budget, "price": b.last_price, "round_trips": b.round_trips,
+                "orders": len(b.orders), "flags": flags}
+        sleeve = sleeves.get(b.symbol)
+        if sleeve and sleeve.state is not SleeveState.FLAT:
+            coin["short"] = {"contracts": sleeve.contracts, "entry": sleeve.entry,
+                             "unrealized": sleeve.equity() - sleeve.margin_in}
+            coin["flags"].append("short open")
+        coins.append(coin)
+    return status_html(title, mode.value, start, total, twin_total, coins)
 
 
 def status_text(bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = (),
@@ -106,7 +131,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             if saved:
                 bot.restore(saved)
                 log.info("%s: resumed saved state (%s, %d open orders)", symbol, bot.state.value, len(bot.orders))
-                extra = config.budget_for(symbol) - bot.initial_budget
+                # Handed-over coins are part of the running budget but not of the config's USDT budget.
+                extra = config.budget_for(symbol) + bot.adopted_value - bot.initial_budget
                 if extra > 0:
                     top_ups[symbol] = extra
                 elif extra < 0:
@@ -220,7 +246,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 b.events.clear()
             if bridge:
                 for symbol, _, _, message in events:
-                    bridge.notify(f"{symbol}: {message}")
+                    bridge.notify(event_html(symbol, message), html=True)
 
         for group in (sleeves, twin_sleeves):
             for sleeve in group.values():
@@ -241,7 +267,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 return HELP
             async with lock:
                 if command == "/status":
-                    return status_text(bots, reserve, config.mode, twins, sleeves, twin_sleeves)
+                    return status_message("MEXC Bot", bots, reserve, config.mode, twins, sleeves, twin_sleeves), True
                 if command in ("/pause", "/stop"):  # a short is never left running unattended
                     for group in (sleeves, twin_sleeves):
                         for sleeve in group.values():
@@ -273,9 +299,9 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 last = store.load_value("last_summary") or {}
                 if now.hour == config.telegram.daily_summary_utc_hour and last.get("date") != now.date().isoformat():
                     trips = sum(b.round_trips for b in bots)
-                    text = "Daily summary\n" + status_text(bots, reserve, config.mode, twins, sleeves, twin_sleeves)
+                    text = status_message("Daily summary", bots, reserve, config.mode, twins, sleeves, twin_sleeves)
                     if last:
-                        text += f"\nRound trips since last summary: {trips - last['round_trips']}"
+                        text += f"\n<pre>{'Round trips since last summary':<31}{trips - last['round_trips']:>4}</pre>"
                     if live:
                         async with lock:  # never check in the middle of a trading step
                             try:
@@ -287,9 +313,10 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                         checks = store.load_value("books_checks") or {"entries": []}
                         checks["entries"] = (checks["entries"] + [[int(time.time() * 1000), problems]])[-60:]
                         store.save({}, {"books_checks": checks})
-                        text += ("\nBooks vs MEXC: match" if not problems
-                                 else "\nBOOKS MISMATCH - please check:\n" + "\n".join(problems))
-                    bridge.notify(text)
+                        text += ("\n✅ Books match MEXC" if not problems
+                                 else "\n⚠️ <b>BOOKS MISMATCH - please check:</b>\n"
+                                 + "\n".join(html_escape(p) for p in problems))
+                    bridge.notify(text, html=True)
                     store.save({}, {"last_summary": {"date": now.date().isoformat(), "round_trips": trips}})
                 await asyncio.sleep(60)
 
@@ -317,9 +344,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 tasks.create_task(run_bots(bots, config.poll_interval_sec, config.status_interval_min,
                                            persist, record_equity, lock, twins, sleeves, twin_sleeves, twin_funding))
                 if bridge:
-                    bridge.notify(f"mexcbot started ({config.mode.value} mode)\n"
-                                  + status_text(bots, reserve, config.mode, twins, sleeves, twin_sleeves)
-                                  + "\n\nSend /help for commands.")
+                    bridge.notify(status_message("Bot started", bots, reserve, config.mode, twins, sleeves, twin_sleeves)
+                                  + "\n\nSend /help for commands.", html=True)
                     tasks.create_task(bridge.run_sender())
                     tasks.create_task(bridge.run_commands(handle_command))
                     tasks.create_task(daily_summary())

@@ -44,8 +44,11 @@ class TelegramClient:
             raise TelegramError(self.mask(str(data.get("description", data))))
         return data["result"]
 
-    async def send_message(self, chat_id: str, text: str) -> None:
-        await self.call("sendMessage", chat_id=chat_id, text=text[:MAX_MESSAGE], disable_web_page_preview=True)
+    async def send_message(self, chat_id: str, text: str, html: bool = False) -> None:
+        params = {"chat_id": chat_id, "text": text[:MAX_MESSAGE], "disable_web_page_preview": True}
+        if html:
+            params["parse_mode"] = "HTML"
+        await self.call("sendMessage", **params)
 
     async def get_updates(self, offset: int | None, timeout: int = 25) -> list[dict]:
         params = {"timeout": timeout, "allowed_updates": ["message"]}
@@ -58,27 +61,32 @@ class TelegramClient:
             await self._session.close()
 
 
-CommandHandler = Callable[[str], Awaitable[str]]
+CommandHandler = Callable[[str], Awaitable["str | tuple[str, bool]"]]  # text, or (text, is_html)
 
 
 class TelegramBridge:
     def __init__(self, client: TelegramClient, chat_id: str):
         self.client = client
         self.chat_id = str(chat_id)
-        self.queue: asyncio.Queue[str] = asyncio.Queue()
+        self.queue: asyncio.Queue[tuple[str, bool]] = asyncio.Queue()
 
-    def notify(self, text: str) -> None:
+    def notify(self, text: str, html: bool = False) -> None:
         """Queue an alert; never blocks the trading loop."""
-        self.queue.put_nowait(text)
+        self.queue.put_nowait((text, html))
 
     async def run_sender(self) -> None:
+        from mexcbot.notify.format import plain
+
         while True:
-            text = await self.queue.get()
+            text, html = await self.queue.get()
             for attempt in range(5):
                 try:
-                    await self.client.send_message(self.chat_id, text)
+                    await self.client.send_message(self.chat_id, text, html)
                     break
                 except TelegramError as e:
+                    if html and "parse" in str(e).lower():  # formatting rejected: send it plain
+                        text, html = plain(text), False
+                        continue
                     log.warning("telegram send failed (attempt %d): %s", attempt + 1, e)
                     await asyncio.sleep(min(60, 5 * 2**attempt))
 
@@ -111,4 +119,5 @@ class TelegramBridge:
         except Exception as e:  # a failing command must not kill the listener
             log.exception("telegram command %s failed", command)
             reply = f"{command} failed: {e}"
-        self.notify(reply)
+        text, html = reply if isinstance(reply, tuple) else (reply, False)
+        self.notify(text, html)

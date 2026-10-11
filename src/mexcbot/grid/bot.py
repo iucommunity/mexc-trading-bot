@@ -62,6 +62,7 @@ class GridBot:
         self.rebuilds = 0
         self.stopped_at_ms: int | None = None
         self.manual_stop = False  # set by the kill switch: no automatic restart until resume
+        self.adopted_value = Decimal(0)  # value of handed-over coins, part of initial_budget
         self.last_price: Decimal | None = None
         self._trend_cache: tuple[int, bool] | None = None  # (day number, uptrend?)
         self._uptrend: bool | None = None  # hysteresis state, None until first evaluated
@@ -257,6 +258,7 @@ class GridBot:
         """Take over coins the user already holds; they count at today's price as capital."""
         self.base += coins
         self.initial_budget += coins * price
+        self.adopted_value += coins * price
         self._event("coins_adopted", f"took over {coins} {self.market.base} (~{coins * price:.2f} "
                                      f"{self.market.quote}); budget now {self.initial_budget:.2f}")
         return f"{self.symbol}: took over {coins} {self.market.base}"
@@ -302,6 +304,7 @@ class GridBot:
             "rebuilds": self.rebuilds,
             "stopped_at_ms": self.stopped_at_ms,
             "manual_stop": self.manual_stop,
+            "adopted_value": str(self.adopted_value),
             "last_price": str(self.last_price) if self.last_price is not None else None,
             "uptrend": self._uptrend,
         }
@@ -326,6 +329,7 @@ class GridBot:
         self.rebuilds = data["rebuilds"]
         self.stopped_at_ms = data["stopped_at_ms"]
         self.manual_stop = data.get("manual_stop", False)  # absent in snapshots from older versions
+        self.adopted_value = Decimal(data.get("adopted_value", "0"))
         self.last_price = Decimal(data["last_price"]) if data["last_price"] is not None else None
         self._uptrend = data["uptrend"]
         if self.state is GridState.RUNNING and self.engine is None:

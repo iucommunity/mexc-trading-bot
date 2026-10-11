@@ -34,7 +34,7 @@ async def test_only_the_owner_chat_is_obeyed():
     await bridge.handle_update(update(999, "/stop"), echo)
     assert bridge.queue.empty()  # stranger ignored
     await bridge.handle_update(update(42, "/stop@MyMexcBot now"), echo)
-    assert bridge.queue.get_nowait() == "ran /stop"
+    assert bridge.queue.get_nowait() == ("ran /stop", False)
     await bridge.handle_update(update(42, "hello"), echo)
     assert bridge.queue.empty()  # not a command
 
@@ -45,7 +45,7 @@ async def test_failing_command_reports_instead_of_crashing():
 
     bridge = TelegramBridge(FakeClient(), "42")
     await bridge.handle_update(update(42, "/stop"), broken)
-    assert "exchange down" in bridge.queue.get_nowait()
+    assert "exchange down" in bridge.queue.get_nowait()[0]
 
 
 def test_token_is_masked():
@@ -128,3 +128,51 @@ async def test_get_updates_sends_long_poll_and_http_timeouts_separately():
     assert url.endswith("/getUpdates")
     assert body["timeout"] == 25 and body["offset"] == 7
     assert http_timeout == 35
+
+
+async def test_html_replies_and_plain_fallback():
+    async def status(command):
+        return "<b>ok</b>", True
+
+    client = FakeClient()
+    bridge = TelegramBridge(client, "42")
+    await bridge.handle_update(update(42, "/status"), status)
+    assert bridge.queue.get_nowait() == ("<b>ok</b>", True)
+
+    class Picky(FakeClient):
+        async def send_message(self, chat_id, text, html=False):
+            if html:
+                raise TelegramError("Bad Request: can't parse entities")
+            self.sent.append((chat_id, text))
+
+    picky = Picky()
+    bridge = TelegramBridge(picky, "42")
+    bridge.notify("<b>a &amp; b</b>", html=True)
+    import asyncio
+    task = asyncio.create_task(bridge.run_sender())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    assert picky.sent == [("42", "a & b")]  # sent as plain text instead of being lost
+
+
+def test_status_layout_is_aligned_and_escaped():
+    from mexcbot.notify.format import price, status_html
+    coins = [
+        {"symbol": "BTC/USDT", "state": "running", "value": D("251.25"), "budget": D(250), "price": D("83865.33"),
+         "round_trips": 0, "orders": 14, "flags": []},
+        {"symbol": "ENA/USDT", "state": "running", "value": D("2443.26"), "budget": D("2398.07"), "price": D("0.23318"),
+         "round_trips": 8, "orders": 51, "flags": []},
+        {"symbol": "ETH/USDT", "state": "waiting", "value": D("248.79"), "budget": D(250), "price": D("2535.71"),
+         "round_trips": 0, "orders": 0, "flags": ["short open"],
+         "short": {"contracts": 4, "entry": D("2506.1"), "unrealized": D("-1.21")}},
+    ]
+    text = status_html("MEXC Bot", "live", D("2898.07"), D("2943.30"), D("2942.71"), coins)
+    assert text.index("ENA/USDT") < text.index("BTC/USDT") < text.index("ETH/USDT")  # largest first
+    assert "2,943.30" in text and "+45.23" in text and "83,865.33" in text and "0.23318" in text
+    assert "🟡 ETH/USDT" in text and "waiting (downtrend) · short open" in text and "4 ctr" in text
+    assert "Trades" not in text.split("ETH/USDT")[1]  # waiting coins don't list grid trades
+    for line in text.splitlines():
+        if not line.startswith("<"):
+            assert len(line) <= 34, line  # fits a phone screen without wrapping
+    assert price(D("0.0000123")) == "0.000012" and price(D("2.5")) == "2.5"
+    assert "&lt;" in status_html("a<b", "live", D(1), D(1), None, [])
