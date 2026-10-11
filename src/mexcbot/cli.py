@@ -150,7 +150,9 @@ async def cmd_live_selftest(config_path: str) -> int:
 async def cmd_review(config_path: str, send: bool, days: int, settings: bool) -> int:
     """Weekly review: print it, and with --send deliver it to Telegram."""
     from mexcbot.notify.telegram import TelegramClient
-    from mexcbot.review import available_for_plan, build_review, now_ms, remember_review, settings_check
+    from mexcbot.notify.format import plain
+    from mexcbot.notify.telegram import TelegramError
+    from mexcbot.review import available_for_plan, gather_review, now_ms, remember_review, review_html, review_text, settings_check
     from mexcbot.store import StateStore
 
     config = load_config(config_path)
@@ -173,16 +175,21 @@ async def cmd_review(config_path: str, send: bool, days: int, settings: bool) ->
         except Exception as e:  # the review still goes out without the balance
             log.warning("could not read the account balance for the capital plan: %s", e)
             available = None
-        text = build_review(config, store, now_ms(), days, lines, available)
-        print(text)
+        review = gather_review(config, store, now_ms(), days, lines, available)
+        print(review_text(review))
         if send:
             secrets = Secrets()
             if not secrets.has_telegram:
                 print("Telegram is not configured; not sent.")
                 return 1
             client = TelegramClient(secrets.telegram_bot_token.get_secret_value())
+            html = review_html(review)
             try:
-                await client.send_message(secrets.telegram_chat_id, text)
+                try:
+                    await client.send_message(secrets.telegram_chat_id, html, html=True)
+                except TelegramError as e:  # formatting rejected: send it plain rather than not at all
+                    log.warning("styled review rejected (%s) - sending plain text", e)
+                    await client.send_message(secrets.telegram_chat_id, plain(html))
             finally:
                 await client.close()
             remember_review(config, store, now_ms())

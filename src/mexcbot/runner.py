@@ -25,9 +25,10 @@ from mexcbot.exchange import MexcClient
 from mexcbot.grid.bot import GridBot, GridState
 from mexcbot.grid.engine import GridError
 from mexcbot.grid.short import ShortSleeve, SleeveState
-from mexcbot.notify.format import event_html, status_html
+from mexcbot.notify.format import event_html, pct, signed, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
+from mexcbot.review import capital_at
 from mexcbot.store import StateStore
 
 log = logging.getLogger("mexcbot.runner")
@@ -299,9 +300,16 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 last = store.load_value("last_summary") or {}
                 if now.hour == config.telegram.daily_summary_utc_hour and last.get("date") != now.date().isoformat():
                     trips = sum(b.round_trips for b in bots)
-                    text = status_message("Daily summary", bots, reserve, config.mode, twins, sleeves, twin_sleeves)
+                    total_now = sum(coin_equity(b, sleeves) for b in bots) + reserve
+                    now_ms = int(time.time() * 1000)
+                    text = status_message("Daily summary", bots, reserve, config.mode, twins, sleeves, twin_sleeves) + "\n"
                     if last:
-                        text += f"\n<pre>{'Round trips since last summary':<31}{trips - last['round_trips']:>4}</pre>"
+                        if "equity" in last:  # the day's result, with money added in between left out
+                            entries = (store.load_value("capital_history") or {}).get("entries", [])
+                            added = capital_at(entries, now_ms) - capital_at(entries, last["ts"])
+                            day = total_now - Decimal(last["equity"]) - added
+                            text += f"\n📆 Today: <b>{signed(day)} USDT</b> ({pct(day / total_now)})"
+                        text += f"\n🔁 {trips - last['round_trips']:,} round trips since yesterday"
                     if live:
                         async with lock:  # never check in the middle of a trading step
                             try:
@@ -317,7 +325,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                                  else "\n⚠️ <b>BOOKS MISMATCH - please check:</b>\n"
                                  + "\n".join(html_escape(p) for p in problems))
                     bridge.notify(text, html=True)
-                    store.save({}, {"last_summary": {"date": now.date().isoformat(), "round_trips": trips}})
+                    store.save({}, {"last_summary": {"date": now.date().isoformat(), "round_trips": trips,
+                                                     "equity": str(total_now), "ts": now_ms}})
                 await asyncio.sleep(60)
 
         record_equity()  # baseline at every start, so reviews have a starting value

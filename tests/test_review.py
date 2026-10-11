@@ -118,7 +118,8 @@ def plan_config() -> BotConfig:
 
 def save_values(store, btc, eth, ena):
     for symbol, value in (("BTC/USDT", btc), ("ETH/USDT", eth), ("ENA/USDT", ena)):
-        store.save({symbol: {"quote": str(value), "base": "0", "last_price": "1"}})
+        store.save({symbol: {"quote": str(value), "base": "0", "last_price": "1", "state": "running",
+                             "retired_round_trips": 0, "engine": None, "orders": {}}})
 
 
 def test_plan_phase_one_grows_only_btc_and_eth(store):
@@ -166,3 +167,27 @@ def test_plan_uses_its_own_step_days(store):
     store.save({}, {"growth_capital_history": {"entries": [[NOW - 4 * DAY_MS, "500"]]},
                     "books_checks": {"entries": [[NOW - k * DAY_MS, []] for k in range(1, 4)]}})
     assert "MET" in capital_step(store, NOW, None, config, available=D(4000))
+
+
+def test_review_html_is_sectioned_escaped_and_phone_width(store):
+    import re
+    from mexcbot.review import gather_review, review_html
+    store.save({}, {"capital_history": {"entries": [[0, "2898"]]},
+                    "growth_capital_history": {"entries": [[NOW - 8 * DAY_MS, "500"]]},
+                    "books_checks": {"entries": [[NOW - k * DAY_MS, []] for k in range(1, 4)]}})
+    store.record_equity(NOW - 6 * DAY_MS, "2898", {"twin_total": "2898"})
+    store.record_equity(NOW, "2950", {"twin_total": "2948"})
+    save_values(store, 250, 250, 2450)
+    settings = [{"symbol": "BTC/USDT", "rank": 41, "of": 60, "keep": False, "cur_cagr": 0.01, "cur_dd": 0.18,
+                 "best": {"spacing_pct": 1.5, "atr_multiplier": 6.0, "stop_loss_pct": 10.0}, "best_cagr": 0.09, "best_dd": 0.07},
+                "ETH<b>/USDT custom note"]
+    r = gather_review(plan_config(), store, NOW, settings=settings, available=D(4306))
+    html = review_html(r)
+    for part in ("Weekly review", "💰 Result", "📈 Activity", "🔍 Checks", "🪜 Capital plan", "✅ Normal week",
+                 "✅ Live is tracking the twin", "✅ Books matched MEXC on 3/3 days", "👀 BTC settings rank 41/60",
+                 "Criteria met", "+52.00", "4,306.00"):
+        assert part in html, part
+    assert "ETH&lt;b&gt;/USDT" in html  # untrusted text is escaped
+    for block in re.findall(r"<pre>(.*?)</pre>", html, re.S):
+        for line in block.split(chr(10)):
+            assert len(line) <= 34, line

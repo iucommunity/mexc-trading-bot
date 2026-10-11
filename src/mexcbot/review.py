@@ -1,17 +1,23 @@
 """Weekly review: what the bot did, how live compares with its simulated twin and with the
 strategy's own history, whether its books matched MEXC, whether the current settings
-still sit in the robust region on the latest data, and whether the next capital step's
-criteria are met. Nothing here changes the bot; changes stay a decision for the user.
+still sit in the robust region on the latest data, and where the capital plan stands.
+Nothing here changes the bot; changes stay a decision for the user.
+
+The numbers are gathered once (`gather_review`) and rendered as plain text for the console
+(`review_text`) or as HTML for Telegram (`review_html`).
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal
+from html import escape
 from pathlib import Path
 
 from mexcbot.config import BotConfig
+from mexcbot.notify.format import pct, row, signed, usdt
 from mexcbot.store import StateStore
 
 DAY_MS = 86_400_000
@@ -19,9 +25,14 @@ DAY_MS = 86_400_000
 # from the 2018-2026 backtests in research/ (454 weeks, 113 four-week periods).
 WEEK_RANGE = (Decimal("-0.0434"), Decimal("0.0488"))
 FOUR_WEEK_RANGE = (Decimal("-0.0649"), Decimal("0.1530"))
-# Capital ladder agreed with the user, and the days each step must have run first.
+# Capital ladder used when no capital plan is configured, with the days each step must run.
 CAPITAL_LADDER = [(Decimal(500), 7), (Decimal(1000), 14), (Decimal(2000), 14)]
 MAX_TRACKING_GAP = Decimal("0.015")  # live vs twin, as a share of capital
+EVENT_LABELS = (("stop_loss", "Stops", "stop-losses"), ("trend_exit", "Exits", "trend exits"),
+                ("grid_started", "Rebuilds", "grid starts"), ("order_lost", "Lost ord.", "orders cancelled outside the bot"))
+
+
+# ----- equity changes ------------------------------------------------------------------
 
 
 @dataclass
@@ -68,13 +79,13 @@ def change_between(store: StateStore, start_ms: int, end_ms: int) -> Change | No
 def round_trips(state: dict | None) -> int:
     if not state:
         return 0
-    return state["retired_round_trips"] + ((state.get("engine") or {}).get("round_trips") or 0)
+    return state.get("retired_round_trips", 0) + ((state.get("engine") or {}).get("round_trips") or 0)
 
 
-def describe_range(pct: Decimal, band: tuple[Decimal, Decimal]) -> str:
-    if pct < band[0]:
+def describe_range(value: Decimal, band: tuple[Decimal, Decimal]) -> str:
+    if value < band[0]:
         return "worse than 95% of historical periods - worth a look"
-    if pct > band[1]:
+    if value > band[1]:
         return "better than 95% of historical periods"
     return "within the normal range"
 
@@ -97,137 +108,331 @@ def coin_values(config: BotConfig, store: StateStore) -> dict[str, Decimal]:
     return values
 
 
-def plan_step(config: BotConfig, store: StateStore, growth: Decimal, available: Decimal | None = None) -> str | None:
-    """Where the target split stands and how much the next step adds (None without a plan)."""
+# ----- capital plan --------------------------------------------------------------------
+
+
+@dataclass
+class PlanInfo:
+    now: list[tuple[str, Decimal]]  # (coin, share of value)
+    goal: list[tuple[str, Decimal]]
+    phase: int  # 1 = growing only the weighted pairs, 2 = growing all, 0 = fully deployed
+    growing: list[str]
+    gap: Decimal
+    step: Decimal
+    capital_from: Decimal
+    available: Decimal | None
+    buffer: Decimal
+
+
+def plan_info(config: BotConfig, store: StateStore, growth: Decimal, available: Decimal | None = None) -> PlanInfo | None:
     target = config.capital_plan.target_split
     values = coin_values(config, store)
     if not target or set(values) != set(config.symbols):
         return None
     total_target = sum(target.values())
     total_value = sum(values.values())
-    now = " / ".join(f"{s.split('/')[0]} {values[s] / total_value:.0%}" for s in config.symbols)
-    goal = " / ".join(f"{s.split('/')[0]} {target.get(s, 0) / total_target:.0%}" for s in config.symbols)
+    coin = lambda s: s.split("/")[0]
+    now = [(coin(s), values[s] / total_value) for s in config.symbols]
+    goal = [(coin(s), target.get(s, Decimal(0)) / total_target) for s in config.symbols]
     fixed = [s for s, p in config.pairs.items() if p.budget_usdt is not None]
-    weighted = [s for s in config.symbols if s not in fixed]
-    money = ""
-    if available is not None:
-        money = f" Available for the plan: {max(available, Decimal(0)):.0f} USDT (keeping {config.capital_plan.buffer_usdt:.0f} outside the bot)."
-        if available < 50:
-            return f"Split now {now} (target {goal}).{money} Fully deployed - no further steps until more USDT is added."
-    # Phase 1: value the weighted pairs need so every fixed pair is at (or below) its target share
+    weighted = [coin(s) for s in config.symbols if s not in fixed]
+    info = PlanInfo(now, goal, 0, weighted, Decimal(0), Decimal(0), config.capital_usdt, available,
+                    config.capital_plan.buffer_usdt)
+    if available is not None and available < 50:
+        return info  # fully deployed
+    # Value the weighted pairs need so every fixed pair is at (or below) its target share
     needed_total = max((values[s] / (target.get(s, 0) / total_target) for s in fixed if target.get(s)), default=Decimal(0))
-    gap = needed_total - total_value
-    if fixed and gap > total_value * Decimal("0.02"):
-        step = min(growth, gap)  # at most doubling the growing pairs per step
-        if available is not None:
-            step = min(step, available)
-        step = (step / 50).quantize(Decimal(1)) * 50 or Decimal(50)
-        return (f"Split now {now} (target {goal}). Phase 1: grow {'/'.join(s.split('/')[0] for s in weighted)} "
-                f"by about {gap:.0f} USDT in total to reach the target; next step +{step:.0f} USDT "
-                f"(capital_usdt {config.capital_usdt:.0f} -> {config.capital_usdt + step:.0f}).{money}")
-    step = total_value * Decimal("0.25")
+    info.gap = needed_total - total_value
+    if fixed and info.gap > total_value * Decimal("0.02"):
+        info.phase, step = 1, min(growth, info.gap)  # at most doubling the growing pairs per step
+    else:
+        info.phase, step = 2, total_value * Decimal("0.25")
     if available is not None:
         step = min(step, available)
-    step = (step / 50).quantize(Decimal(1)) * 50
+    info.step = (step / 50).quantize(Decimal(1)) * 50 or Decimal(50)
+    return info
+
+
+def plan_step(config: BotConfig, store: StateStore, growth: Decimal, available: Decimal | None = None) -> str | None:
+    """Plain-text line for the capital plan (None without a plan)."""
+    info = plan_info(config, store, growth, available)
+    if info is None:
+        return None
+    now = " / ".join(f"{c} {s:.0%}" for c, s in info.now)
+    goal = " / ".join(f"{c} {s:.0%}" for c, s in info.goal)
+    money = ""
+    if info.available is not None:
+        money = (f" Available for the plan: {max(info.available, Decimal(0)):.0f} USDT "
+                 f"(keeping {info.buffer:.0f} outside the bot).")
+    if info.phase == 0:
+        return f"Split now {now} (target {goal}).{money} Fully deployed - no further steps until more USDT is added."
+    if info.phase == 1:
+        return (f"Split now {now} (target {goal}). Phase 1: grow {'/'.join(info.growing)} "
+                f"by about {info.gap:.0f} USDT in total to reach the target; next step +{info.step:.0f} USDT "
+                f"(capital_usdt {info.capital_from:.0f} -> {info.capital_from + info.step:.0f}).{money}")
     return (f"Split now {now} (target {goal}). Phase 2: target reached - next step grows all pairs together "
-            f"by about {step:.0f} USDT in the target split (switch fixed budgets to weights; tell Claude).{money}")
+            f"by about {info.step:.0f} USDT in the target split (switch fixed budgets to weights; tell Claude).{money}")
+
+
+@dataclass
+class StepInfo:
+    current: Decimal  # capital of the growing (weighted) pairs
+    plan: PlanInfo | None
+    ladder_target: Decimal | None
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def met(self) -> bool:
+        return not self.reasons
+
+
+def step_info(store: StateStore, now_ms: int, change: Change | None, config: BotConfig | None = None,
+              available: Decimal | None = None) -> StepInfo | None:
+    entries = ((store.load_value("growth_capital_history") or store.load_value("capital_history") or {})
+               .get("entries", []))
+    if not entries:
+        return None
+    current, since = Decimal(entries[-1][1]), entries[-1][0]
+    ladder_target = next((c for c, _ in CAPITAL_LADDER if c > current), None)
+    wait_days = next((d for c, d in CAPITAL_LADDER if c >= current), 14)
+    plan = plan_info(config, store, current, available) if config else None
+    if plan:
+        wait_days = config.capital_plan.step_days
+    info = StepInfo(current, plan, ladder_target)
+    if plan and plan.phase == 0:
+        info.reasons.append("no USDT left for the plan")
+    days = (now_ms - since) / DAY_MS
+    checks = [e for e in (store.load_value("books_checks") or {}).get("entries", []) if e[0] >= since]
+    if days < wait_days:
+        info.reasons.append(f"{days:.0f} of {wait_days} days at {current:.0f} USDT")
+    if len(checks) < 3:
+        info.reasons.append(f"{len(checks)} of 3 daily books checks done")
+    if any(problems for _, problems in checks):
+        info.reasons.append("a books check found a mismatch")
+    if change and change.twin_pct is not None and abs(change.live_pct - change.twin_pct) > MAX_TRACKING_GAP:
+        info.reasons.append(f"live and twin differ by {abs(change.live_pct - change.twin_pct):.1%}")
+    return info
 
 
 def capital_step(store: StateStore, now_ms: int, change: Change | None, config: BotConfig | None = None,
                  available: Decimal | None = None) -> str:
-    """Next capital step for the weighted pairs (BTC/ETH), with its safety criteria."""
-    entries = ((store.load_value("growth_capital_history") or store.load_value("capital_history") or {})
-               .get("entries", []))
-    if not entries:
+    """Plain-text capital step for the weighted pairs (BTC/ETH), with its safety criteria."""
+    info = step_info(store, now_ms, change, config, available)
+    if info is None:
         return "Capital: no history yet."
-    current, since = Decimal(entries[-1][1]), entries[-1][0]
-    next_steps = [c for c, _ in CAPITAL_LADDER if c > current] + [None]
-    target = next_steps[0]
-    wait_days = next((d for c, d in CAPITAL_LADDER if c >= current), 14)
-    plan = plan_step(config, store, current, available) if config else None
-    if plan:
-        wait_days = config.capital_plan.step_days
-    days = (now_ms - since) / DAY_MS
-    checks = [e for e in (store.load_value("books_checks") or {}).get("entries", []) if e[0] >= since]
-    reasons = []
-    if days < wait_days:
-        reasons.append(f"{days:.0f} of {wait_days} days at {current:.0f} USDT")
-    if len(checks) < 3:
-        reasons.append(f"{len(checks)} of 3 daily books checks done")
-    if any(problems for _, problems in checks):
-        reasons.append("a books check found a mismatch")
-    if change and change.twin_pct is not None and abs(change.live_pct - change.twin_pct) > MAX_TRACKING_GAP:
-        reasons.append(f"live and twin differ by {abs(change.live_pct - change.twin_pct):.1%}")
-    step = f"{target:.0f} USDT" if target else "your full USDT balance (final step)"
-    head = f"BTC/ETH capital: {current:.0f} USDT."
-    if plan:
-        head += f"\n{plan}"
+    head = f"BTC/ETH capital: {info.current:.0f} USDT."
+    step = f"{info.ladder_target:.0f} USDT" if info.ladder_target else "your full USDT balance (final step)"
+    if info.plan:
+        head += f"\n{plan_step(config, store, info.current, available)}"
         step = "the step above"
-    if reasons:
-        return f"{head}\nNext step ({step}) when: " + "; ".join(reasons) + "."
+    if info.reasons:
+        return f"{head}\nNext step ({step}) when: " + "; ".join(info.reasons) + "."
     return f"{head}\nCriteria for the next step ({step}) are MET. Tell Claude if you want to take it."
 
 
-def build_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 7,
-                 settings_lines: list[str] | None = None, available: Decimal | None = None) -> str:
-    start_ms = now_ms - days * DAY_MS
-    lines = [f"Weekly review ({config.mode.value}), last {days} days"]
+# ----- the review ----------------------------------------------------------------------
 
+
+@dataclass
+class Review:
+    mode: str
+    days: int
+    start_ms: int
+    end_ms: int
+    week: Change | None
+    total: Change | None
+    activity: list[tuple[str, str, int, int | None]]  # symbol, state, round trips, twin round trips
+    events: dict[str, int]
+    short_results: list[tuple[str, str]]
+    fees: Decimal
+    checks: list  # [ts, problems]
+    settings: list  # dicts from settings_check, or plain strings
+    step: StepInfo | None
+    capital_text: str
+
+
+def gather_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 7,
+                  settings: list | None = None, available: Decimal | None = None) -> Review:
+    start_ms = now_ms - days * DAY_MS
     week = change_between(store, start_ms, now_ms)
     total = change_between(store, 0, now_ms)
-    if week:
-        lines.append(f"Result: {week.live_pnl:+.2f} USDT ({week.live_pct:+.2%}) on {week.capital:.0f} capital"
-                     + (f", deposits {week.deposits:+.0f} excluded" if week.deposits else ""))
-        lines.append(f"  vs history: {describe_range(week.live_pct, WEEK_RANGE)} "
-                     f"(normal week {WEEK_RANGE[0]:+.1%} to {WEEK_RANGE[1]:+.1%})")
-        if week.twin_pnl is not None:
-            gap = week.live_pct - week.twin_pct
-            verdict = "tracking" if abs(gap) <= MAX_TRACKING_GAP else "DIVERGING - real fills differ from the model"
-            lines.append(f"  simulated twin: {week.twin_pnl:+.2f} USDT ({week.twin_pct:+.2%}), live {gap:+.2%} vs twin: {verdict}")
-    else:
-        lines.append("Result: not enough equity history yet (recorded hourly).")
-    if total and week and total.start_ms < week.start_ms:
-        lines.append(f"Since start: {total.live_pnl:+.2f} USDT ({total.live_pct:+.2%})")
-
     last = store.load_value("last_review") or {}
-    lines.append("Activity:")
+    activity = []
     for symbol in config.symbols:
         live_state, twin_state = store.load_bot(symbol), store.load_bot("twin:" + symbol)
         trips = round_trips(live_state) - last.get("trips", {}).get(symbol, 0)
-        twin_trips = round_trips(twin_state) - last.get("trips", {}).get("twin:" + symbol, 0)
-        state = live_state["state"] if live_state else "not started"
-        lines.append(f"  {symbol}: {state}, {trips} round trips" + (f" (twin {twin_trips})" if twin_state else ""))
+        twin = round_trips(twin_state) - last.get("trips", {}).get("twin:" + symbol, 0) if twin_state else None
+        activity.append((symbol, live_state["state"] if live_state else "not started", trips, twin))
     events = store.events_between(start_ms, now_ms)
-    for kind, label in (("stop_loss", "stop-losses"), ("trend_exit", "trend exits"), ("grid_started", "grid starts"),
-                        ("order_lost", "orders cancelled outside the bot"), ("short_opened", "shorts opened"),
-                        ("short_closed", "shorts closed")):
-        n = sum(1 for e in events if e[2] == kind)
-        if n:
-            lines.append(f"  {n} {label}")
-    for _, symbol, kind, message in events:
-        if kind in ("short_closed", "short_gone"):
-            lines.append(f"  {symbol} {message}")
+    counts = {}
+    for _, _, kind, _ in events:
+        counts[kind] = counts.get(kind, 0) + 1
+    short_results = [(symbol, message) for _, symbol, kind, message in events if kind in ("short_closed", "short_gone")]
     fees = Decimal(0)
     for _, symbol, side, price, amount, fee, currency in store.fills_between(start_ms, now_ms):
         if currency == "USDT":
             fees += Decimal(fee)
         elif currency == symbol.split("/")[0]:
             fees += Decimal(fee) * Decimal(price)
-    lines.append(f"  fees paid: {fees:.2f} USDT")
-
     checks = [e for e in (store.load_value("books_checks") or {}).get("entries", []) if e[0] >= start_ms]
-    if checks:
-        bad = [p for _, p in checks if p]
-        lines.append(f"Books vs MEXC: {len(checks) - len(bad)} of {len(checks)} daily checks matched"
-                     + ("" if not bad else " - latest problem: " + "; ".join(bad[-1])))
-    elif config.mode.value == "live":
-        lines.append("Books vs MEXC: no daily check yet (runs with the daily summary)")
+    return Review(config.mode.value, days, start_ms, now_ms, week, total, activity, counts, short_results, fees,
+                  checks, settings or [], step_info(store, now_ms, week, config, available),
+                  capital_step(store, now_ms, week, config, available))
 
-    if settings_lines:
+
+def settings_line(d: dict | str) -> str:
+    if isinstance(d, str):
+        return d
+    verdict = "keep" if d["keep"] else "REVIEW - current settings fell into the weaker half"
+    b = d["best"]
+    return (f"{d['symbol']}: current rank {d['rank']}/{d['of']} ({verdict}); current {d['cur_cagr']:+.0%}/yr "
+            f"dd {d['cur_dd']:.0%}; best region {b['spacing_pct']}% spacing, +/-{b['atr_multiplier']:g}x ATR, "
+            f"{b['stop_loss_pct']:g}% stop: {d['best_cagr']:+.0%}/yr dd {d['best_dd']:.0%}")
+
+
+def review_text(r: Review) -> str:
+    lines = [f"Weekly review ({r.mode}), last {r.days} days"]
+    if r.week:
+        w = r.week
+        lines.append(f"Result: {w.live_pnl:+.2f} USDT ({w.live_pct:+.2%}) on {w.capital:.0f} capital"
+                     + (f", deposits {w.deposits:+.0f} excluded" if w.deposits else ""))
+        lines.append(f"  vs history: {describe_range(w.live_pct, WEEK_RANGE)} "
+                     f"(normal week {WEEK_RANGE[0]:+.1%} to {WEEK_RANGE[1]:+.1%})")
+        if w.twin_pnl is not None:
+            gap = w.live_pct - w.twin_pct
+            verdict = "tracking" if abs(gap) <= MAX_TRACKING_GAP else "DIVERGING - real fills differ from the model"
+            lines.append(f"  simulated twin: {w.twin_pnl:+.2f} USDT ({w.twin_pct:+.2%}), live {gap:+.2%} vs twin: {verdict}")
+    else:
+        lines.append("Result: not enough equity history yet (recorded hourly).")
+    if r.total and r.week and r.total.start_ms < r.week.start_ms:
+        lines.append(f"Since start: {r.total.live_pnl:+.2f} USDT ({r.total.live_pct:+.2%})")
+    lines.append("Activity:")
+    for symbol, state, trips, twin in r.activity:
+        lines.append(f"  {symbol}: {state}, {trips} round trips" + (f" (twin {twin})" if twin is not None else ""))
+    for kind, _, label in EVENT_LABELS + (("short_opened", "", "shorts opened"), ("short_closed", "", "shorts closed")):
+        if r.events.get(kind):
+            lines.append(f"  {r.events[kind]} {label}")
+    lines += [f"  {symbol} {message}" for symbol, message in r.short_results]
+    lines.append(f"  fees paid: {r.fees:.2f} USDT")
+    if r.checks:
+        bad = [p for _, p in r.checks if p]
+        lines.append(f"Books vs MEXC: {len(r.checks) - len(bad)} of {len(r.checks)} daily checks matched"
+                     + ("" if not bad else " - latest problem: " + "; ".join(bad[-1])))
+    elif r.mode == "live":
+        lines.append("Books vs MEXC: no daily check yet (runs with the daily summary)")
+    if r.settings:
         lines.append("Settings check (last 12 months):")
-        lines += [f"  {line}" for line in settings_lines]
-    lines.append(capital_step(store, now_ms, week, config, available))
+        lines += [f"  {settings_line(s)}" for s in r.settings]
+    lines.append(r.capital_text)
     return "\n".join(lines)
+
+
+def _pre(lines: list[str]) -> str:
+    return "<pre>" + escape("\n".join(lines)) + "</pre>"
+
+
+def _date(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%b %d")
+
+
+def review_html(r: Review) -> str:
+    out = [f"<b>📅 Weekly review · {escape(r.mode.upper())}</b>", f"<i>{_date(r.start_ms)} – {_date(r.end_ms)}</i>", ""]
+
+    out.append("<b>💰 Result</b>")
+    if r.week:
+        w = r.week
+        block = [row("Week", signed(w.live_pnl), pct(w.live_pct))]
+        if w.twin_pnl is not None:
+            block.append(row("Twin", signed(w.twin_pnl), pct(w.twin_pct)))
+        if r.total and r.total.start_ms < w.start_ms:
+            block.append(row("All time", signed(r.total.live_pnl), pct(r.total.live_pct)))
+        block.append(row("Capital", usdt(w.capital), "USDT"))
+        if w.deposits:
+            block.append(row("Added", signed(w.deposits), "not profit"))
+        out.append(_pre(block))
+        if w.live_pct < WEEK_RANGE[0]:
+            out.append(f"⚠️ Worse than 95% of past weeks ({WEEK_RANGE[0]:+.1%}) - worth a look")
+        elif w.live_pct > WEEK_RANGE[1]:
+            out.append("🚀 Better than 95% of past weeks")
+        else:
+            out.append(f"✅ Normal week (history {WEEK_RANGE[0]:+.1%} to {WEEK_RANGE[1]:+.1%})")
+        if w.twin_pnl is not None:
+            gap = w.live_pct - w.twin_pct
+            out.append("✅ Live is tracking the twin" if abs(gap) <= MAX_TRACKING_GAP
+                       else f"⚠️ Live differs from the twin by {gap:+.2%} - real fills differ from the model")
+    else:
+        out.append("⏳ Not enough history yet (value is recorded hourly)")
+    out.append("")
+
+    out.append("<b>📈 Activity</b>")
+    block = []
+    for symbol, state, trips, twin in r.activity:
+        coin = symbol.split("/")[0]
+        if trips or state == "running":
+            block.append(f"{coin:<6}{trips:>8,} trips" + (f"  twin {twin:,}" if twin is not None else ""))
+        else:
+            block.append(f"{coin:<6}{state:>14}")
+    opened, closed = r.events.get("short_opened", 0), r.events.get("short_closed", 0)
+    if opened or closed:
+        block.append(row("Shorts", f"{opened} / {closed}", "open/closed"))
+    for kind, short_label, _ in EVENT_LABELS:
+        if r.events.get(kind):
+            block.append(row(short_label, str(r.events[kind])))
+    block.append(row("Fees", usdt(r.fees), "USDT"))
+    out.append(_pre(block))
+    out += [f"• {escape(symbol.split('/')[0])}: {escape(message)}" for symbol, message in r.short_results]
+    out.append("")
+
+    out.append("<b>🔍 Checks</b>")
+    if r.checks:
+        bad = [p for _, p in r.checks if p]
+        out.append(f"✅ Books matched MEXC on {len(r.checks)}/{len(r.checks)} days" if not bad
+                   else f"⚠️ Books mismatch on {len(bad)}/{len(r.checks)} days: {escape('; '.join(bad[-1]))}")
+    elif r.mode == "live":
+        out.append("⏳ No daily books check yet")
+    for s in r.settings:
+        if isinstance(s, str):
+            out.append(f"• {escape(s)}")
+            continue
+        coin, b = s["symbol"].split("/")[0], s["best"]
+        if s["keep"]:
+            out.append(f"✅ {coin} settings rank {s['rank']}/{s['of']} - keep")
+        else:
+            out.append(f"👀 {coin} settings rank {s['rank']}/{s['of']} - watch "
+                       f"(best last year: {b['spacing_pct']}% · ±{b['atr_multiplier']:g}× · {b['stop_loss_pct']:g}% stop)")
+    out.append("")
+
+    out.append("<b>🪜 Capital plan</b>")
+    st = r.step
+    if st is None:
+        out.append("⏳ No capital history yet")
+    else:
+        block = [row("Growing", usdt(st.current), "BTC+ETH")]
+        p = st.plan
+        if p:
+            block.append(f"{'Now':<9}" + "  ".join(f"{c} {s:.0%}" for c, s in p.now))
+            block.append(f"{'Target':<9}" + "  ".join(f"{c} {s:.0%}" for c, s in p.goal))
+            if p.phase == 1:
+                block.append(row("To go", usdt(p.gap), "USDT"))
+                block.append(row("Next step", f"+{p.step:,.0f}", "USDT"))
+            elif p.phase == 2:
+                block.append(row("Phase 2", f"+{p.step:,.0f}", "all coins"))
+            if p.available is not None:
+                block.append(row("Available", usdt(max(p.available, Decimal(0))), "USDT"))
+                block.append(row("Kept out", usdt(p.buffer), "USDT"))
+        out.append(_pre(block))
+        if p and p.phase == 0:
+            out.append("✅ Fully deployed - no further steps until more USDT is added")
+        elif st.met:
+            out.append("✅ <b>Criteria met</b> - reply \"go\" to take the next step")
+        else:
+            out.append("⏳ Next step when: " + escape("; ".join(st.reasons)))
+    return "\n".join(out)
+
+
+def build_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 7,
+                 settings_lines: list | None = None, available: Decimal | None = None) -> str:
+    return review_text(gather_review(config, store, now_ms, days, settings_lines, available))
 
 
 def remember_review(config: BotConfig, store: StateStore, now_ms: int) -> None:
@@ -238,7 +443,7 @@ def remember_review(config: BotConfig, store: StateStore, now_ms: int) -> None:
     store.save({}, {"last_review": {"ts": now_ms, "trips": trips}})
 
 
-def settings_check(config: BotConfig, data_dir: Path, workers: int = 4) -> list[str]:
+def settings_check(config: BotConfig, data_dir: Path, workers: int = 4) -> list[dict]:
     """Re-run the settings sweep on the latest 12 complete months and rank the live settings."""
     from concurrent.futures import ProcessPoolExecutor
 
@@ -257,7 +462,7 @@ def settings_check(config: BotConfig, data_dir: Path, workers: int = 4) -> list[
     exchange = ccxt.mexc()
     exchange.load_markets()
 
-    lines = []
+    results = []
     for symbol in config.symbols:
         g = config.grid_for(symbol)
         current = {"spacing_pct": float(g.spacing_pct), "atr_multiplier": float(g.range.atr_multiplier),
@@ -278,15 +483,10 @@ def settings_check(config: BotConfig, data_dir: Path, workers: int = 4) -> list[
         rank = next(pos for pos, i in enumerate(order, 1) if rows[i][0] == current)
         cur_m = rows[order[rank - 1]][1]
         best_p, best_m = rows[order[0]]
-        share = rank / len(rows)
-        verdict = "keep" if share <= 0.5 else "REVIEW - current settings fell into the weaker half"
-        lines.append(
-            f"{symbol}: current rank {rank}/{len(rows)} ({verdict}); "
-            f"current {cur_m['cagr']:+.0%}/yr dd {cur_m['max_drawdown']:.0%}; "
-            f"best region {best_p['spacing_pct']}% spacing, +/-{best_p['atr_multiplier']:g}x ATR, "
-            f"{best_p['stop_loss_pct']:g}% stop: {best_m['cagr']:+.0%}/yr dd {best_m['max_drawdown']:.0%}"
-        )
-    return lines
+        results.append({"symbol": symbol, "rank": rank, "of": len(rows), "keep": rank / len(rows) <= 0.5,
+                        "cur_cagr": cur_m["cagr"], "cur_dd": cur_m["max_drawdown"], "best": best_p,
+                        "best_cagr": best_m["cagr"], "best_dd": best_m["max_drawdown"]})
+    return results
 
 
 async def available_for_plan(config: BotConfig, store: StateStore) -> Decimal | None:
