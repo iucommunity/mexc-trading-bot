@@ -369,7 +369,7 @@ def review_html(r: Review) -> str:
     for symbol, state, trips, twin in r.activity:
         coin = symbol.split("/")[0]
         if trips or state == "running":
-            block.append(f"{coin:<6}{trips:>8,} trips" + (f"  twin {twin:,}" if twin is not None else ""))
+            block.append(f"{coin:<6}{trips:>8,} {'trip ' if trips == 1 else 'trips'}" + (f"  twin {twin:,}" if twin is not None else ""))
         else:
             block.append(f"{coin:<6}{state:>14}")
     opened, closed = r.events.get("short_opened", 0), r.events.get("short_closed", 0)
