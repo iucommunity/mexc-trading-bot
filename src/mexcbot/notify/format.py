@@ -36,7 +36,7 @@ def price(x: Decimal | None) -> str:
 
 
 def row(label: str, value: str, extra: str = "") -> str:
-    return f"{label:<8}{value:>12}" + (f"  {extra}" if extra else "")
+    return f"{label:<9}{value:>12}" + (f"  {extra}" if extra else "")
 
 
 def status_html(title: str, mode: str, start: Decimal, total: Decimal, twin_total: Decimal | None,
