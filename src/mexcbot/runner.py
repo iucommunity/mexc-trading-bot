@@ -100,6 +100,9 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
         for symbol in config.symbols:
             bot = GridBot(symbol, markets[symbol], config.grid_for(symbol), config.budget_for(symbol), broker)
             saved = store.load_bot(symbol)
+            adopt = config.pairs[symbol].adopt_coins
+            if not saved and adopt:  # first start of this pair: take over the user's coins
+                await adopt_coins(bot, adopt, client, paper_exchange)
             if saved:
                 bot.restore(saved)
                 log.info("%s: resumed saved state (%s, %d open orders)", symbol, bot.state.value, len(bot.orders))
@@ -150,7 +153,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
         live_futures: LiveFuturesBroker | None = None
         twin_futures: PaperFutures | None = None
         paper_futures: PaperFutures | None = None
-        if config.short.enabled or any(store.load_bot(SHORT_KEY + s) for s in config.symbols):
+        if any(config.short_for(s).enabled or store.load_bot(SHORT_KEY + s) for s in config.symbols):
             keys = (secrets.mexc_api_key.get_secret_value(), secrets.mexc_api_secret.get_secret_value())                 if secrets.has_exchange_keys else ("", "")  # contract sizes are public data
             live_futures = LiveFuturesBroker(*keys)
             sizes = {s: await live_futures.contract_size(s) for s in config.symbols}
@@ -164,7 +167,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                     paper_futures.restore(saved_pf)
                 main_futures = paper_futures
             for bot in bots:
-                sleeve = ShortSleeve(bot, main_futures, config.short)
+                sleeve = ShortSleeve(bot, main_futures, config.short_for(bot.symbol))
                 if saved := store.load_bot(SHORT_KEY + bot.symbol):
                     sleeve.restore(saved)
                 sleeves[bot.symbol] = sleeve
@@ -173,7 +176,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 if saved_tf := store.load_value("twin_futures"):
                     twin_futures.restore(saved_tf)
                 for twin in twins:
-                    sleeve = ShortSleeve(twin, twin_futures, config.short)
+                    sleeve = ShortSleeve(twin, twin_futures, config.short_for(twin.symbol))
                     if saved := store.load_bot(TWIN_KEY + SHORT_KEY + twin.symbol):
                         sleeve.restore(saved)
                     twin_sleeves[twin.symbol] = sleeve
@@ -189,6 +192,11 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
         if not capital_history["entries"] or Decimal(capital_history["entries"][-1][1]) != capital:
             capital_history["entries"].append([int(time.time() * 1000), str(capital)])
             store.save({}, {"capital_history": capital_history})
+        # The capital ladder only concerns the weighted pairs (fixed-budget pairs never grow).
+        growth = store.load_value("growth_capital_history") or {"entries": []}
+        if not growth["entries"] or Decimal(growth["entries"][-1][1]) != config.growth_capital:
+            growth["entries"].append([int(time.time() * 1000), str(config.growth_capital)])
+            store.save({}, {"growth_capital_history": growth})
 
         def persist() -> None:
             fills = [f for b in bots for f in b.journal]
@@ -323,6 +331,20 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 await bridge.client.close()
             if live_futures:
                 await live_futures.close()
+
+
+async def adopt_coins(bot: GridBot, coins: Decimal, client: MexcClient, paper: PaperExchange | None) -> None:
+    """Hand the user's existing coins to a new grid, after checking they are really there."""
+    if paper is not None:
+        paper.free[bot.market.base] += coins  # paper mode: simulate the holding
+    else:
+        balance = await client.exchange.fetch_balance()
+        free = Decimal(str((balance.get("free") or {}).get(bot.market.base) or 0))
+        if free < coins:
+            raise ConfigError(f"{bot.symbol}: adopt_coins is {coins} but only {free} {bot.market.base} "
+                              "is free on the account")
+    price = await client.fetch_last_price(bot.symbol)
+    log.info(bot.adopt(coins, price))
 
 
 async def seed_twin(twin: GridBot, live: GridBot, exchange: PaperExchange) -> None:

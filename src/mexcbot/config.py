@@ -78,6 +78,9 @@ class ShortSettings(BaseModel):
     # Short notional as a share of the coin's grid equity (0.5 = half). Isolated margin.
     size: Decimal = Field(default=Decimal("0.5"), gt=0, le=1)
     leverage: int = Field(default=1, ge=1, le=2)
+    # Close the short at once if price rises this % above its entry (null = only the daily
+    # trend rule closes it); no new short until the grid's next waiting period.
+    stop_pct: Decimal | None = Field(default=None, gt=0, lt=100)
 
 
 class TelegramSettings(BaseModel):
@@ -90,8 +93,21 @@ class TelegramSettings(BaseModel):
 class PairConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    weight: Decimal = Field(gt=0)
+    # Either a share of the capital (weight) or a fixed USDT budget. Pairs with a fixed budget
+    # don't grow when capital_usdt is raised; weighted pairs share whatever is left.
+    weight: Decimal | None = Field(default=None, gt=0)
+    budget_usdt: Decimal | None = Field(default=None, gt=0)
+    # Coins you already hold that this pair's grid takes over once, at its first start
+    # (on top of its USDT budget). From then on the bot manages - and may sell - them.
+    adopt_coins: Decimal | None = Field(default=None, gt=0)
     grid: dict[str, Any] = Field(default_factory=dict)  # overrides of the global grid settings
+    short: dict[str, Any] = Field(default_factory=dict)  # overrides of the global short settings
+
+    @model_validator(mode="after")
+    def _one_sizing(self) -> PairConfig:
+        if (self.weight is None) == (self.budget_usdt is None):
+            raise ValueError("each pair needs exactly one of weight or budget_usdt")
+        return self
 
 
 def _deep_merge(base: dict, overrides: dict) -> dict:
@@ -129,6 +145,12 @@ class BotConfig(BaseModel):
             if not symbol.endswith("/USDT"):
                 raise ValueError(f"{symbol}: only */USDT pairs are supported (capital is in USDT)")
             self.grid_for(symbol)  # validate per-pair overrides early
+            self.short_for(symbol)
+        fixed = sum((p.budget_usdt for p in self.pairs.values() if p.budget_usdt), Decimal(0))
+        if fixed > self.tradable:
+            raise ValueError(f"fixed budgets ({fixed}) exceed the tradable capital ({self.tradable})")
+        if fixed == self.tradable and any(p.weight for p in self.pairs.values()):
+            raise ValueError("no capital left for the weighted pairs - raise capital_usdt")
         return self
 
     @property
@@ -141,10 +163,28 @@ class BotConfig(BaseModel):
             return self.grid
         return GridSettings.model_validate(_deep_merge(self.grid.model_dump(), overrides))
 
+    def short_for(self, symbol: str) -> ShortSettings:
+        overrides = self.pairs[symbol].short
+        if not overrides:
+            return self.short
+        return ShortSettings.model_validate(_deep_merge(self.short.model_dump(), overrides))
+
+    @property
+    def tradable(self) -> Decimal:
+        return self.capital_usdt * (1 - self.reserve_pct / 100)
+
     def budget_for(self, symbol: str) -> Decimal:
-        total_weight = sum(p.weight for p in self.pairs.values())
-        tradable = self.capital_usdt * (1 - self.reserve_pct / 100)
-        return tradable * self.pairs[symbol].weight / total_weight
+        pair = self.pairs[symbol]
+        if pair.budget_usdt is not None:
+            return pair.budget_usdt
+        fixed = sum((p.budget_usdt for p in self.pairs.values() if p.budget_usdt), Decimal(0))
+        total_weight = sum(p.weight for p in self.pairs.values() if p.weight)
+        return (self.tradable - fixed) * pair.weight / total_weight
+
+    @property
+    def growth_capital(self) -> Decimal:
+        """USDT in the weighted pairs - the part that grows when capital_usdt is raised."""
+        return sum((self.budget_for(s) for s, p in self.pairs.items() if p.weight), Decimal(0))
 
 
 class Secrets(BaseSettings):

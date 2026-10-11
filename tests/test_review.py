@@ -61,7 +61,7 @@ def test_review_text_has_all_sections(store):
     store.record_equity(NOW, "504", {"twin_total": "503"})
     text = build_review(config(), store, NOW, settings_lines=["BTC/USDT: current rank 5/60 (keep)"])
     for part in ("Weekly review", "Result: +4.00 USDT", "within the normal range", "simulated twin",
-                 "Activity:", "fees paid", "Settings check", "Capital: 500 USDT"):
+                 "Activity:", "fees paid", "Settings check", "BTC/ETH capital: 500 USDT"):
         assert part in text, part
 
 

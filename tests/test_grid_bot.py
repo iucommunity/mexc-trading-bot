@@ -274,3 +274,18 @@ async def test_add_capital_while_waiting_only_raises_budget():
     assert bot.state is GridState.WAITING
     await bot.add_capital(D(100))
     assert bot.state is GridState.WAITING and bot.quote == BUDGET + 100 and exchange.orders == {}
+
+
+async def test_adopted_coins_fund_the_grid_and_only_the_excess_is_sold():
+    market = make_market()
+    exchange = PaperExchange({SYMBOL: market}, {"USDT": D(100), "BTC": D(20)})  # user's coins: 20 BTC
+    broker = ScriptedBroker(exchange, D("100.5"))
+    bot = GridBot(SYMBOL, market, GridSettings(), D(100), broker)
+    bot.adopt(D(20), D("100.5"))
+    assert bot.initial_budget == D(100) + 20 * D("100.5")
+    await bot.start()
+    assert bot.state is GridState.RUNNING
+    held = exchange.total("BTC")
+    assert 0 < held < 20  # sold the part the grid doesn't need as inventory
+    assert held >= bot.engine.base_required
+    assert exchange.total("USDT") == bot.quote and exchange.total("BTC") == bot.base

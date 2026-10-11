@@ -140,3 +140,47 @@ async def test_sleeve_state_survives_restart():
     fresh.restore(sleeve.to_dict())
     assert fresh.to_dict() == sleeve.to_dict()
     assert fresh.equity() == sleeve.equity()
+
+
+async def test_short_stop_loss_closes_early_and_waits_for_the_next_downtrend():
+    bot, broker, futures, sleeve = await waiting_grid_with_sleeve()
+    sleeve.settings = ShortSettings(enabled=True, size=D("0.25"), stop_pct=D(15))
+    await sleeve.after_grid_step()
+    entry = sleeve.entry
+    broker.move(str(entry * D("1.10")))  # +10%: below the stop, still in a downtrend
+    await sleeve.before_grid_step()
+    assert sleeve.state is SleeveState.OPEN
+    broker.move(str(entry * D("1.16")))  # +16%: stop hit
+    await sleeve.before_grid_step()
+    assert sleeve.state is SleeveState.FLAT and sleeve.stopped_this_wait and sleeve.realized < 0
+    await sleeve.after_grid_step()
+    assert sleeve.state is SleeveState.FLAT  # no re-short in the same waiting period
+    bot.state = GridState.RUNNING  # the downtrend ends...
+    await sleeve.after_grid_step()
+    assert not sleeve.stopped_this_wait
+    bot.state = GridState.WAITING  # ...and a new one starts
+    await sleeve.after_grid_step()
+    assert sleeve.state is SleeveState.OPEN
+
+
+async def test_adopt_refuses_coins_that_are_not_free():
+    from types import SimpleNamespace
+
+    from mexcbot.config import ConfigError
+    from mexcbot.runner import adopt_coins
+
+    bot, broker, _ = await started_bot()
+
+    class Ex:
+        async def fetch_balance(self):
+            return {"free": {"BTC": 5.0}}
+
+    async def last_price(symbol):
+        return D(100)
+
+    client = SimpleNamespace(exchange=Ex(), fetch_last_price=last_price)
+    with pytest.raises(ConfigError, match="only 5.0"):
+        await adopt_coins(bot, D(8), client, None)
+    before = bot.base
+    await adopt_coins(bot, D(4), client, None)
+    assert bot.base == before + 4

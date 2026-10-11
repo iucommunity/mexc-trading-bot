@@ -80,7 +80,9 @@ def describe_range(pct: Decimal, band: tuple[Decimal, Decimal]) -> str:
 
 
 def capital_step(store: StateStore, now_ms: int, change: Change | None) -> str:
-    entries = (store.load_value("capital_history") or {}).get("entries", [])
+    """Next step on the capital ladder, which covers the weighted pairs (BTC/ETH) only."""
+    entries = ((store.load_value("growth_capital_history") or store.load_value("capital_history") or {})
+               .get("entries", []))
     if not entries:
         return "Capital: no history yet."
     current, since = Decimal(entries[-1][1]), entries[-1][0]
@@ -100,8 +102,8 @@ def capital_step(store: StateStore, now_ms: int, change: Change | None) -> str:
         reasons.append(f"live and twin differ by {abs(change.live_pct - change.twin_pct):.1%}")
     step = f"{target:.0f} USDT" if target else "your full USDT balance (final step)"
     if reasons:
-        return f"Capital: {current:.0f} USDT. Next step ({step}) when: " + "; ".join(reasons) + "."
-    return (f"Capital: {current:.0f} USDT. Criteria for the next step ({step}) are MET. "
+        return f"BTC/ETH capital: {current:.0f} USDT. Next step ({step}) when: " + "; ".join(reasons) + "."
+    return (f"BTC/ETH capital: {current:.0f} USDT. Criteria for the next step ({step}) are MET. "
             "Tell Claude if you want to raise it.")
 
 

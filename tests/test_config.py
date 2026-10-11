@@ -81,3 +81,29 @@ def test_live_mode_with_keys_ok():
 def test_empty_keys_count_as_missing():
     secrets = no_env_secrets(mexc_api_key=SecretStr(""), mexc_api_secret=SecretStr(""))
     assert not secrets.has_exchange_keys
+
+
+def test_fixed_budget_pairs_and_growth_capital():
+    config = BotConfig.model_validate({
+        "capital_usdt": 1000,
+        "pairs": {"BTC/USDT": {"weight": 50}, "ETH/USDT": {"weight": 50},
+                  "ENA/USDT": {"budget_usdt": 500, "adopt_coins": 8554.86, "short": {"size": 0.25, "stop_pct": 15}}},
+        "short": {"enabled": True},
+    })
+    assert config.budget_for("ENA/USDT") == 500
+    assert config.budget_for("BTC/USDT") == config.budget_for("ETH/USDT") == 250
+    assert config.growth_capital == 500  # only the weighted pairs grow
+    ena = config.short_for("ENA/USDT")
+    assert ena.enabled and ena.size == Decimal("0.25") and ena.stop_pct == 15
+    assert config.short_for("BTC/USDT").size == Decimal("0.5") and config.short_for("BTC/USDT").stop_pct is None
+
+
+def test_pair_sizing_is_validated():
+    with pytest.raises(ValidationError, match="exactly one"):
+        make_config(pairs={"BTC/USDT": {"weight": 1, "budget_usdt": 100}})
+    with pytest.raises(ValidationError, match="exactly one"):
+        make_config(pairs={"BTC/USDT": {}})
+    with pytest.raises(ValidationError, match="exceed"):
+        make_config(pairs={"BTC/USDT": {"budget_usdt": 2000}})
+    with pytest.raises(ValidationError, match="no capital left"):
+        make_config(pairs={"BTC/USDT": {"budget_usdt": 1000}, "ETH/USDT": {"weight": 1}})

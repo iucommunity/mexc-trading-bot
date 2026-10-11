@@ -253,6 +253,14 @@ class GridBot:
         self._event("halted", f"kill switch: all orders cancelled, sold to {self.market.quote}", logging.WARNING)
         return f"{self.symbol}: stopped, {self.quote:.2f} {self.market.quote} (dust {self.base} {self.market.base})"
 
+    def adopt(self, coins: Decimal, price: Decimal) -> str:
+        """Take over coins the user already holds; they count at today's price as capital."""
+        self.base += coins
+        self.initial_budget += coins * price
+        self._event("coins_adopted", f"took over {coins} {self.market.base} (~{coins * price:.2f} "
+                                     f"{self.market.quote}); budget now {self.initial_budget:.2f}")
+        return f"{self.symbol}: took over {coins} {self.market.base}"
+
     async def add_capital(self, amount: Decimal) -> str:
         """Give this grid more USDT. A running grid is rebuilt around the current price so
         the new money is used straight away; otherwise it is used at the next start."""

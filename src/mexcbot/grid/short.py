@@ -48,6 +48,7 @@ class ShortSleeve:
         self.realized = Decimal(0)  # total result of closed shorts
         self.trades = 0
         self.last_mark: Decimal | None = None
+        self.stopped_this_wait = False  # short stop hit: no new short until the next waiting period
         self.peers: list[ShortSleeve] = []  # sleeves sharing the futures account
         self.on_change: Callable[[], None] | None = None  # saves state before exchange actions
 
@@ -67,10 +68,16 @@ class ShortSleeve:
             await self.close("price is back above its average")
         else:
             self.last_mark = await self.broker.mark_price(self.symbol)
+            stop = self.settings.stop_pct
+            if stop and self.last_mark >= self.entry * (1 + stop / 100):
+                self.stopped_this_wait = True
+                await self.close(f"short stop-loss, price rose {stop}% above the entry")
 
     async def after_grid_step(self) -> None:
-        if (self.settings.enabled and self.state is SleeveState.FLAT
-                and self.grid.state is GridState.WAITING and not self.grid.manual_stop):
+        if self.grid.state is not GridState.WAITING:
+            self.stopped_this_wait = False  # a new downtrend may short again
+        elif (self.settings.enabled and self.state is SleeveState.FLAT and not self.grid.manual_stop
+              and not self.stopped_this_wait):
             await self.open()
 
     # ----- transitions ---------------------------------------------------------------------
@@ -185,7 +192,8 @@ class ShortSleeve:
         return {"state": self.state.value, "contracts": self.contracts, "entry": str(self.entry),
                 "contract_size": str(self.contract_size), "margin_in": str(self.margin_in),
                 "open_fee": str(self.open_fee), "realized": str(self.realized), "trades": self.trades,
-                "last_mark": str(self.last_mark) if self.last_mark is not None else None}
+                "last_mark": str(self.last_mark) if self.last_mark is not None else None,
+                "stopped_this_wait": self.stopped_this_wait}
 
     def restore(self, data: dict) -> None:
         self.state = SleeveState(data["state"])
@@ -197,6 +205,7 @@ class ShortSleeve:
         self.realized = Decimal(data["realized"])
         self.trades = data["trades"]
         self.last_mark = Decimal(data["last_mark"]) if data["last_mark"] is not None else None
+        self.stopped_this_wait = data.get("stopped_this_wait", False)
 
     def _save(self) -> None:
         if self.on_change:
