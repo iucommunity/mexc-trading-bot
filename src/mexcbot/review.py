@@ -97,7 +97,7 @@ def coin_values(config: BotConfig, store: StateStore) -> dict[str, Decimal]:
     return values
 
 
-def plan_step(config: BotConfig, store: StateStore, growth: Decimal) -> str | None:
+def plan_step(config: BotConfig, store: StateStore, growth: Decimal, available: Decimal | None = None) -> str | None:
     """Where the target split stands and how much the next step adds (None without a plan)."""
     target = config.capital_plan.target_split
     values = coin_values(config, store)
@@ -109,21 +109,32 @@ def plan_step(config: BotConfig, store: StateStore, growth: Decimal) -> str | No
     goal = " / ".join(f"{s.split('/')[0]} {target.get(s, 0) / total_target:.0%}" for s in config.symbols)
     fixed = [s for s, p in config.pairs.items() if p.budget_usdt is not None]
     weighted = [s for s in config.symbols if s not in fixed]
+    money = ""
+    if available is not None:
+        money = f" Available for the plan: {max(available, Decimal(0)):.0f} USDT (keeping {config.capital_plan.buffer_usdt:.0f} outside the bot)."
+        if available < 50:
+            return f"Split now {now} (target {goal}).{money} Fully deployed - no further steps until more USDT is added."
     # Phase 1: value the weighted pairs need so every fixed pair is at (or below) its target share
     needed_total = max((values[s] / (target.get(s, 0) / total_target) for s in fixed if target.get(s)), default=Decimal(0))
     gap = needed_total - total_value
     if fixed and gap > total_value * Decimal("0.02"):
         step = min(growth, gap)  # at most doubling the growing pairs per step
+        if available is not None:
+            step = min(step, available)
         step = (step / 50).quantize(Decimal(1)) * 50 or Decimal(50)
         return (f"Split now {now} (target {goal}). Phase 1: grow {'/'.join(s.split('/')[0] for s in weighted)} "
                 f"by about {gap:.0f} USDT in total to reach the target; next step +{step:.0f} USDT "
-                f"(capital_usdt {config.capital_usdt:.0f} -> {config.capital_usdt + step:.0f}).")
-    step = (total_value * Decimal("0.25") / 50).quantize(Decimal(1)) * 50
+                f"(capital_usdt {config.capital_usdt:.0f} -> {config.capital_usdt + step:.0f}).{money}")
+    step = total_value * Decimal("0.25")
+    if available is not None:
+        step = min(step, available)
+    step = (step / 50).quantize(Decimal(1)) * 50
     return (f"Split now {now} (target {goal}). Phase 2: target reached - next step grows all pairs together "
-            f"by about {step:.0f} USDT in the target split (switch fixed budgets to weights; tell Claude).")
+            f"by about {step:.0f} USDT in the target split (switch fixed budgets to weights; tell Claude).{money}")
 
 
-def capital_step(store: StateStore, now_ms: int, change: Change | None, config: BotConfig | None = None) -> str:
+def capital_step(store: StateStore, now_ms: int, change: Change | None, config: BotConfig | None = None,
+                 available: Decimal | None = None) -> str:
     """Next capital step for the weighted pairs (BTC/ETH), with its safety criteria."""
     entries = ((store.load_value("growth_capital_history") or store.load_value("capital_history") or {})
                .get("entries", []))
@@ -133,7 +144,9 @@ def capital_step(store: StateStore, now_ms: int, change: Change | None, config: 
     next_steps = [c for c, _ in CAPITAL_LADDER if c > current] + [None]
     target = next_steps[0]
     wait_days = next((d for c, d in CAPITAL_LADDER if c >= current), 14)
-    plan = plan_step(config, store, current) if config else None
+    plan = plan_step(config, store, current, available) if config else None
+    if plan:
+        wait_days = config.capital_plan.step_days
     days = (now_ms - since) / DAY_MS
     checks = [e for e in (store.load_value("books_checks") or {}).get("entries", []) if e[0] >= since]
     reasons = []
@@ -156,7 +169,7 @@ def capital_step(store: StateStore, now_ms: int, change: Change | None, config: 
 
 
 def build_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 7,
-                 settings_lines: list[str] | None = None) -> str:
+                 settings_lines: list[str] | None = None, available: Decimal | None = None) -> str:
     start_ms = now_ms - days * DAY_MS
     lines = [f"Weekly review ({config.mode.value}), last {days} days"]
 
@@ -213,7 +226,7 @@ def build_review(config: BotConfig, store: StateStore, now_ms: int, days: int = 
     if settings_lines:
         lines.append("Settings check (last 12 months):")
         lines += [f"  {line}" for line in settings_lines]
-    lines.append(capital_step(store, now_ms, week, config))
+    lines.append(capital_step(store, now_ms, week, config, available))
     return "\n".join(lines)
 
 
@@ -274,6 +287,21 @@ def settings_check(config: BotConfig, data_dir: Path, workers: int = 4) -> list[
             f"{best_p['stop_loss_pct']:g}% stop: {best_m['cagr']:+.0%}/yr dd {best_m['max_drawdown']:.0%}"
         )
     return lines
+
+
+async def available_for_plan(config: BotConfig, store: StateStore) -> Decimal | None:
+    """Account USDT not already in the bot's grids, minus the buffer kept outside (live only)."""
+    from mexcbot.config import Secrets
+    from mexcbot.exchange import MexcClient
+
+    secrets = Secrets()
+    if config.mode.value != "live" or not secrets.has_exchange_keys:
+        return None
+    async with MexcClient(secrets) as client:
+        balance = await client.exchange.fetch_balance()
+    account = Decimal(str((balance.get("total") or {}).get("USDT") or 0))
+    in_grids = sum((Decimal(b["quote"]) for b in (store.load_bot(s) for s in config.symbols) if b), Decimal(0))
+    return account - in_grids - config.capital_plan.buffer_usdt
 
 
 def now_ms() -> int:

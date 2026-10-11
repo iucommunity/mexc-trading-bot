@@ -98,6 +98,8 @@ class CapitalPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_split: dict[str, Decimal] = Field(default_factory=dict)  # e.g. {ENA/USDT: 40, BTC/USDT: 30}
+    step_days: int = Field(default=7, ge=1)  # minimum days at a capital level before the next step
+    buffer_usdt: Decimal = Field(default=Decimal(0), ge=0)  # USDT always kept outside the bot
 
 
 class PairConfig(BaseModel):

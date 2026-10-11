@@ -150,7 +150,7 @@ async def cmd_live_selftest(config_path: str) -> int:
 async def cmd_review(config_path: str, send: bool, days: int, settings: bool) -> int:
     """Weekly review: print it, and with --send deliver it to Telegram."""
     from mexcbot.notify.telegram import TelegramClient
-    from mexcbot.review import build_review, now_ms, remember_review, settings_check
+    from mexcbot.review import available_for_plan, build_review, now_ms, remember_review, settings_check
     from mexcbot.store import StateStore
 
     config = load_config(config_path)
@@ -168,7 +168,12 @@ async def cmd_review(config_path: str, send: bool, days: int, settings: bool) ->
             lines = [f"settings check failed: {e}"]
     store = StateStore(path)
     try:
-        text = build_review(config, store, now_ms(), days, lines)
+        try:
+            available = await available_for_plan(config, store)
+        except Exception as e:  # the review still goes out without the balance
+            log.warning("could not read the account balance for the capital plan: %s", e)
+            available = None
+        text = build_review(config, store, now_ms(), days, lines, available)
         print(text)
         if send:
             secrets = Secrets()

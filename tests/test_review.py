@@ -148,3 +148,21 @@ def test_plan_rejects_unknown_pairs():
     with pytest.raises(Exception, match="target_split"):
         BotConfig.model_validate({"capital_usdt": 100, "pairs": {"BTC/USDT": {"weight": 1}},
                                   "capital_plan": {"target_split": {"DOGE/USDT": 50}}})
+
+
+def test_plan_steps_are_capped_by_available_money(store):
+    from mexcbot.review import plan_step
+    save_values(store, 250, 250, 2400)
+    text = plan_step(plan_config(), store, D(500), available=D(300))
+    assert "next step +300 USDT" in text and "Available for the plan: 300 USDT" in text
+    assert "Fully deployed" in plan_step(plan_config(), store, D(500), available=D(10))
+
+
+def test_plan_uses_its_own_step_days(store):
+    config = BotConfig.model_validate({**plan_config().model_dump(mode="json"),
+                                       "capital_plan": {"target_split": {"ENA/USDT": 40, "BTC/USDT": 30, "ETH/USDT": 30},
+                                                        "step_days": 3, "buffer_usdt": 1000}})
+    save_values(store, 250, 250, 2400)
+    store.save({}, {"growth_capital_history": {"entries": [[NOW - 4 * DAY_MS, "500"]]},
+                    "books_checks": {"entries": [[NOW - k * DAY_MS, []] for k in range(1, 4)]}})
+    assert "MET" in capital_step(store, NOW, None, config, available=D(4000))
