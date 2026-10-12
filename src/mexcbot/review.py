@@ -17,7 +17,7 @@ from html import escape
 from pathlib import Path
 
 from mexcbot.config import BotConfig
-from mexcbot.notify.format import pct, row, signed, usdt
+from mexcbot.notify.format import pct, pnl_header, pnl_row, row, signed, usdt
 from mexcbot.store import StateStore
 
 DAY_MS = 86_400_000
@@ -513,34 +513,39 @@ async def available_for_plan(config: BotConfig, store: StateStore) -> Decimal | 
     return account - in_grids - config.capital_plan.buffer_usdt
 
 
-# ----- daily results -------------------------------------------------------------------
+# ----- daily, weekly and monthly results -----------------------------------------------
 
 SUMMARY_GRACE_MS = 10 * 60_000  # the daily summary records equity a minute or so after its hour
 
 
 @dataclass
-class DayResult:
+class PeriodResult:
     start_ms: int
     pnl: Decimal
     pct: Decimal
     realized: Decimal | None  # part of pnl locked in by completed trades; None before it was tracked
-    today: bool  # the day in progress
-    from_start: bool  # the bot started during this day
+    from_start: bool  # the bot started during the period
+    today: bool = False  # the day in progress
 
 
-def daily_results(store: StateStore, now: int, days: int = 7, hour_utc: int = 7,
-                  current: tuple[Decimal, Decimal] | None = None) -> list[DayResult]:
-    """The result of each of the last `days` trading days, oldest first. A trading day runs from
-    one daily summary to the next (hour_utc to hour_utc), so the days add up and match the
-    summaries; the last one is the day in progress. Money added to the bot is left out.
-    current = (equity, realized) right now, so today is not stuck at the last hourly record."""
+Point = tuple[int, Decimal, "Decimal | None"]  # time, equity, realized so far
+
+
+def equity_points(store: StateStore, now: int, current: tuple[Decimal, Decimal] | None = None) -> list[Point]:
+    """Recorded equity up to now, plus current = (equity, realized) right now if given."""
     points = [(ts, Decimal(total), Decimal(d["realized"]) if "realized" in d else None)
               for ts, total, d in store.equity_between(0, now)]
+    if points and points[0][2] is None:  # nothing is locked in when the bot starts
+        points[0] = (points[0][0], points[0][1], Decimal(0))
     if current is not None:
         points.append((now, current[0], current[1]))
-    entries = (store.load_value("capital_history") or {}).get("entries", [])
+    return points
 
-    def last_at(ms: int):
+
+def result_between(points: list[Point], entries: list, start: int, end_bound: int) -> PeriodResult | None:
+    """Result from `start` (a day boundary, where the daily summary records equity) to the last
+    point at or before end_bound; money added in between is left out."""
+    def last_at(ms: int) -> Point | None:
         found = None
         for p in points:
             if p[0] > ms:
@@ -548,41 +553,76 @@ def daily_results(store: StateStore, now: int, days: int = 7, hour_utc: int = 7,
             found = p
         return found
 
-    today_start = now - (now - hour_utc * 3_600_000) % DAY_MS
+    p0, from_start = last_at(start + SUMMARY_GRACE_MS), False
+    if p0 is None:  # the bot started during the period (or later)
+        p0 = next((p for p in points if start < p[0] <= end_bound), None)
+        if p0 is None:
+            return None
+        from_start = True
+    p1 = last_at(end_bound)
+    deposits = capital_at(entries, p1[0]) - capital_at(entries, p0[0])
+    pnl = p1[1] - p0[1] - deposits
+    base = p0[1] + deposits
+    realized = p1[2] - p0[2] if p0[2] is not None and p1[2] is not None else None
+    return PeriodResult(start, pnl, pnl / base if base else Decimal(0), realized, from_start)
+
+
+def day_start(now: int, hour_utc: int) -> int:
+    """Start of the trading day in progress: the latest hour_utc:00 (when the daily summary runs)."""
+    return now - (now - hour_utc * 3_600_000) % DAY_MS
+
+
+def daily_results(store: StateStore, now: int, days: int = 7, hour_utc: int = 7,
+                  current: tuple[Decimal, Decimal] | None = None) -> list[PeriodResult]:
+    """The result of each of the last `days` trading days, oldest first. A trading day runs from
+    one daily summary to the next (hour_utc to hour_utc), so the days add up and match the
+    summaries; the last one is the day in progress. Money added to the bot is left out.
+    current = (equity, realized) right now, so today is not stuck at the last hourly record."""
+    points = equity_points(store, now, current)
+    entries = (store.load_value("capital_history") or {}).get("entries", [])
+    today = day_start(now, hour_utc)
     results = []
     for k in range(days - 1, -1, -1):
-        start = today_start - k * DAY_MS
-        end_bound = now if k == 0 else start + DAY_MS + SUMMARY_GRACE_MS
-        p0, from_start = last_at(start + SUMMARY_GRACE_MS), False
-        if p0 is None:  # the bot started during this day (or later)
-            p0 = next((p for p in points if start < p[0] <= end_bound), None)
-            if p0 is None:
-                continue
-            from_start = True
-        p1 = last_at(end_bound)
-        deposits = capital_at(entries, p1[0]) - capital_at(entries, p0[0])
-        pnl = p1[1] - p0[1] - deposits
-        base = p0[1] + deposits
-        realized = p1[2] - p0[2] if p0[2] is not None and p1[2] is not None else None
-        results.append(DayResult(start, pnl, pnl / base if base else Decimal(0), realized, k == 0, from_start))
+        start = today - k * DAY_MS
+        r = result_between(points, entries, start, now if k == 0 else start + DAY_MS + SUMMARY_GRACE_MS)
+        if r is not None:
+            r.today = k == 0
+            results.append(r)
     return results
 
 
-def daily_html(results: list[DayResult], mode: str, hour_utc: int, capital: Decimal, days: int = 7) -> str:
+def period_results(store: StateStore, now: int, hour_utc: int = 7,
+                   current: tuple[Decimal, Decimal] | None = None) -> list[tuple[str, PeriodResult]]:
+    """Today, this week (from Monday) and this month (from the 1st) so far, with the same
+    day boundary as the daily summary."""
+    points = equity_points(store, now, current)
+    entries = (store.load_value("capital_history") or {}).get("entries", [])
+    today = day_start(now, hour_utc)
+    date = datetime.fromtimestamp(today / 1000, timezone.utc)
+    starts = [("Today", today), ("Week", today - date.weekday() * DAY_MS),
+              ("Month", int(date.replace(day=1).timestamp() * 1000))]
+    out = []
+    for label, start in starts:
+        r = result_between(points, entries, start, now)
+        if r is not None:
+            out.append((label, r))
+    return out
+
+
+def daily_html(results: list[PeriodResult], mode: str, hour_utc: int, capital: Decimal, days: int = 7) -> str:
     out = [f"<b>📈 Daily profit · {escape(mode.upper())}</b>",
            f"<i>Last {days} days · each day starts at {hour_utc:02d}:00 UTC</i>"]
     if not results:
         return "\n".join(out + ["", "Nothing recorded yet."])
-    lines = [f"{'Day':<7}{'P/L':>10}{'%':>8}{'Locked':>9}"]
+    lines = [pnl_header("Day")]
     for r in results:
         label = "Today" if r.today else _date(r.start_ms) + ("*" if r.from_start else "")
-        locked = signed(r.realized) if r.realized is not None else "-"
-        lines.append(f"{label:<7}{signed(r.pnl):>10}{pct(r.pct):>8}{locked:>9}")
+        lines.append(pnl_row(label, r.pnl, r.pct, r.realized))
     total = sum((r.pnl for r in results), Decimal(0))
     known = [r.realized for r in results if r.realized is not None]
-    total_locked = signed(sum(known, Decimal(0))) if len(known) == len(results) else "-"
     lines.append("─" * 34)
-    lines.append(f"{'Total':<7}{signed(total):>10}{pct(total / capital) if capital else '':>8}{total_locked:>9}")
+    lines.append(pnl_row("Total", total, total / capital if capital else None,
+                         sum(known, Decimal(0)) if len(known) == len(results) else None))
     out += ["", _pre(lines),
             "<i>P/L is the change in the bot's value, including price moves of the coins it holds. "
             "Locked is profit from completed trades. Money added to the bot is left out.</i>"]

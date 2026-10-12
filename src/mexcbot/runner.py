@@ -28,7 +28,7 @@ from mexcbot.grid.short import ShortSleeve, SleeveState
 from mexcbot.notify.format import event_html, pct, signed, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
-from mexcbot.review import capital_at, daily_html, daily_results
+from mexcbot.review import PeriodResult, capital_at, daily_html, daily_results, period_results
 from mexcbot.store import StateStore
 
 log = logging.getLogger("mexcbot.runner")
@@ -70,8 +70,9 @@ def pnl_parts(bot: GridBot, sleeves: dict[str, ShortSleeve]) -> tuple[Decimal, D
 
 def status_message(title: str, bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = (),
                    sleeves: dict[str, ShortSleeve] | None = None,
-                   twin_sleeves: dict[str, ShortSleeve] | None = None) -> str:
-    """The organised (HTML) status for Telegram."""
+                   twin_sleeves: dict[str, ShortSleeve] | None = None,
+                   periods: list[tuple[str, PeriodResult]] | None = None, hour_utc: int = 7) -> str:
+    """The organised (HTML) status for Telegram; periods adds the profit-by-period table."""
     sleeves, twin_sleeves = sleeves or {}, twin_sleeves or {}
     start = sum(b.initial_budget for b in bots) + reserve
     total = sum(coin_equity(b, sleeves) for b in bots) + reserve
@@ -88,7 +89,11 @@ def status_message(title: str, bots: list[GridBot], reserve: Decimal, mode: Mode
             coin["short"] = {"contracts": sleeve.contracts, "entry": sleeve.entry}
             coin["flags"].append("short open")
         coins.append(coin)
-    return status_html(title, mode.value, start, total, twin_total, coins)
+    rows = [(label + ("*" if r.from_start else ""), r.pnl, r.pct, r.realized) for label, r in periods or []]
+    note = f"Day from {hour_utc:02d}:00 UTC · week from Monday · month from the 1st"
+    if any(r.from_start for _, r in periods or []):
+        note += " · * since the bot started"
+    return status_html(title, mode.value, start, total, twin_total, coins, rows, note)
 
 
 def status_text(bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[GridBot] = (),
@@ -277,22 +282,27 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             detail["unrealized"] = str(sum((p[2] for p in parts), Decimal(0)))
             store.record_equity(int(time.time() * 1000), str(total), detail)
 
+        def current_values() -> tuple[Decimal, Decimal]:
+            """(equity, realized so far) right now."""
+            total = sum(coin_equity(b, sleeves) for b in bots) + reserve
+            return total, sum((pnl_parts(b, sleeves)[1] for b in bots), Decimal(0))
+
         async def handle_command(command: str) -> str:
             if command in ("/start", "/help"):
                 return HELP
             if command == "/summary":
                 return await summary_text(scheduled=False), True
+            hour = config.telegram.daily_summary_utc_hour
             if command in DAILY_PROFIT:
                 now_ms = int(time.time() * 1000)
-                total_now = sum(coin_equity(b, sleeves) for b in bots) + reserve
-                realized_now = sum((pnl_parts(b, sleeves)[1] for b in bots), Decimal(0))
-                hour = config.telegram.daily_summary_utc_hour
-                days = daily_results(store, now_ms, 7, hour, (total_now, realized_now))
+                days = daily_results(store, now_ms, 7, hour, current_values())
                 entries = (store.load_value("capital_history") or {}).get("entries", [])
                 return daily_html(days, config.mode.value, hour, capital_at(entries, now_ms)), True
             async with lock:
                 if command == "/status":
-                    return status_message("MEXC Bot", bots, reserve, config.mode, twins, sleeves, twin_sleeves), True
+                    periods = period_results(store, int(time.time() * 1000), hour, current_values())
+                    return status_message("MEXC Bot", bots, reserve, config.mode, twins, sleeves, twin_sleeves,
+                                          periods, hour), True
                 if command in ("/pause", "/stop"):  # a short is never left running unattended
                     for group in (sleeves, twin_sleeves):
                         for sleeve in group.values():

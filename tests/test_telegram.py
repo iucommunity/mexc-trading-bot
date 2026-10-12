@@ -166,7 +166,11 @@ def test_status_layout_is_aligned_and_escaped():
          "round_trips": 0, "orders": 0, "flags": ["short open"], "pnl": D("-1.21"), "realized": D("-0.08"),
          "unrealized": D("-1.13"), "short": {"contracts": 4, "entry": D("2506.1")}},
     ]
-    text = status_html("MEXC Bot", "live", D("2898.07"), D("2943.30"), D("2942.71"), coins)
+    periods = [("Today", D("-48.11"), D("-0.0162"), D("0.49")), ("Week", D("-48.11"), D("-0.0162"), D("0.49")),
+               ("Month*", D("15.18"), D("0.0052"), D("32.90"))]
+    text = status_html("MEXC Bot", "live", D("2898.07"), D("2943.30"), D("2942.71"), coins, periods, "week from Monday")
+    assert "Profit by period" in text and "Month*" in text and "-48.11  -1.62%    +0.49" in text
+    assert text.index("Profit by period") < text.index("ENA/USDT")  # before the coins
     assert text.index("ENA/USDT") < text.index("BTC/USDT") < text.index("ETH/USDT")  # largest first
     assert "2,943.30" in text and "+45.23" in text and "83,865.33" in text and "0.23318" in text
     assert "🟡 ETH/USDT" in text and "waiting (downtrend) · short open" in text and "4 ctr" in text

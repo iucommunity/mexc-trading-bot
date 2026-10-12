@@ -197,7 +197,7 @@ def daily_store(store):
     """Bot starts mid-day 97 with 500, gets +500 on day 98; days start at 07:00 UTC."""
     h, m = 3_600_000, 60_000
     store.save({}, {"capital_history": {"entries": [[97 * DAY_MS + 12 * h, "500"], [98 * DAY_MS + 20 * h, "1000"]]}})
-    store.record_equity(97 * DAY_MS + 12 * h, "500", {"realized": "0"})
+    store.record_equity(97 * DAY_MS + 12 * h, "500", {})  # first record: nothing locked in yet
     store.record_equity(98 * DAY_MS + 7 * h + m, "510", {"realized": "4"})  # day 97: +10, 4 locked in
     store.record_equity(98 * DAY_MS + 20 * h, "1012", {"realized": "5"})  # +500 added, +2 earned
     store.record_equity(99 * DAY_MS + 7 * h + m, "1020", {"realized": "9"})  # day 98: +10, 5 locked in
@@ -228,3 +228,16 @@ def test_daily_html_is_phone_width(store):
         for line in block.split(chr(10)):
             assert len(line) <= 34, line
     assert "Nothing recorded yet" in daily_html([], "live", 7, D(0))
+
+
+def test_period_results_today_week_and_month(store):
+    from datetime import datetime, timezone
+    from mexcbot.review import period_results
+    now = daily_store(store)  # day 100 is Saturday 11 April 1970
+    assert datetime.fromtimestamp(now / 1000, timezone.utc).strftime("%a %d %b") == "Sat 11 Apr"
+    periods = dict(period_results(store, now, 7, current=(D(1015), D(10))))
+    assert list(periods) == ["Today", "Week", "Month"]
+    assert (periods["Today"].pnl, periods["Today"].realized, periods["Today"].from_start) == (D(-5), D(1), False)
+    for label in ("Week", "Month"):  # both began before the bot did: everything since its start, +500 left out
+        r = periods[label]
+        assert (r.pnl, r.realized, r.from_start, r.pct) == (D(15), D(10), True, D("0.015"))

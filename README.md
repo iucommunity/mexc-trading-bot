@@ -130,7 +130,7 @@ rebuilt around the current price. Lowering capital is not automatic.
 
 | Command | Effect |
 |---|---|
-| `/status` | equity, profit (realized / unrealized), and each pair's value, P/L, price, trades and open short |
+| `/status` | equity, profit (realized / unrealized), profit for today / this week / this month, and each pair's value, P/L, price, trades and open short |
 | `/summary` | the daily summary right now, with a fresh books check (does not replace the 07:00 one) |
 | `/daily_profit` | profit of each of the last 7 days (07:00→07:00 UTC, like the daily summary), with the part locked in and a total; `/daily-profit` and `/daily` work too |
 | `/pause` | cancel all orders and close shorts; keep the coins |

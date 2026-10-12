@@ -39,10 +39,21 @@ def row(label: str, value: str, extra: str = "") -> str:
     return f"{label:<10}{value:>12}" + (f"  {extra}" if extra else "")
 
 
+def pnl_header(first: str = "") -> str:
+    return f"{first:<7}{'P/L':>10}{'%':>8}{'Locked':>9}"
+
+
+def pnl_row(label: str, pnl: Decimal, share: Decimal | None, locked: Decimal | None) -> str:
+    """One line of a P/L table: result, as a share, and the part locked in ('-' if not known)."""
+    return (f"{label:<7}{signed(pnl):>10}{pct(share) if share is not None else '':>8}"
+            f"{signed(locked) if locked is not None else '-':>9}")
+
+
 def status_html(title: str, mode: str, start: Decimal, total: Decimal, twin_total: Decimal | None,
-                coins: list[dict]) -> str:
+                coins: list[dict], periods: list[tuple] | None = None, periods_note: str = "") -> str:
     """coins: dicts with symbol, state, value, budget, price, round_trips, orders, flags, pnl,
-    realized, unrealized, and optional short = {contracts, entry}."""
+    realized, unrealized, and optional short = {contracts, entry}.
+    periods: (label, pnl, share, locked) rows for the profit-by-period table."""
     realized = sum((c["realized"] for c in coins), Decimal(0))
     unrealized = sum((c["unrealized"] for c in coins), Decimal(0))
     lines = [f"<b>📊 {escape(title)} · {escape(mode.upper())}</b>", "<pre>",
@@ -54,6 +65,11 @@ def status_html(title: str, mode: str, start: Decimal, total: Decimal, twin_tota
     if twin_total is not None:
         lines.append(row("Twin", usdt(twin_total), signed(twin_total - start)))
     lines.append("</pre>")
+    if periods:
+        lines.append("<b>📅 Profit by period</b>")
+        lines.append("<pre>" + escape("\n".join([pnl_header()] + [pnl_row(*p) for p in periods])) + "</pre>")
+        if periods_note:
+            lines.append(f"<i>{escape(periods_note)}</i>")
     for c in sorted(coins, key=lambda c: -c["value"]):
         state = c["state"]
         note = STATE_TEXT.get(state, state) + "".join(f" · {f}" for f in c.get("flags", []))
