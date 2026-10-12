@@ -131,6 +131,7 @@ rebuilt around the current price. Lowering capital is not automatic.
 | Command | Effect |
 |---|---|
 | `/status` | equity, profit (realized / unrealized), and each pair's value, P/L, price, trades and open short |
+| `/summary` | the daily summary right now, with a fresh books check (does not replace the 07:00 one) |
 | `/pause` | cancel all orders and close shorts; keep the coins |
 | `/resume` | rebuild the grids after `/pause` or `/stop` |
 | `/stop` | kill switch: cancel everything, sell the bot's coins to USDT, close shorts; no automatic restart |
@@ -140,7 +141,8 @@ closed with their result, orders cancelled outside the bot, restarts).
 
 **Daily summary** (07:00 UTC): the `/status` layout plus the day's result (with how much was
 locked in), round trips since yesterday, and a **books check** comparing the bot's orders, coins
-and short positions with MEXC (alerting on any mismatch).
+and short positions with MEXC (alerting on any mismatch). If building the summary fails it is
+logged and retried a minute later; it never stops trading.
 
 **Weekly review** (Mondays): the week's result split into realized and unrealized, and whether
 it was a normal week by the strategy's history (−4.3% to +4.9%); live vs a **simulated twin**

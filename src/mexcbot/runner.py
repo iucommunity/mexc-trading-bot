@@ -36,6 +36,7 @@ log = logging.getLogger("mexcbot.runner")
 HELP = (
     "Commands:\n"
     "/status - equity, profit and each pair's state\n"
+    "/summary - the daily summary now (with a books check)\n"
     "/pause - cancel all orders, keep the coins\n"
     "/resume - rebuild the grids (after /pause or /stop)\n"
     "/stop - KILL SWITCH: cancel all orders and sell the bot's coins to USDT"
@@ -277,6 +278,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
         async def handle_command(command: str) -> str:
             if command in ("/start", "/help"):
                 return HELP
+            if command == "/summary":
+                return await summary_text(scheduled=False), True
             async with lock:
                 if command == "/status":
                     return status_message("MEXC Bot", bots, reserve, config.mode, twins, sleeves, twin_sleeves), True
@@ -305,43 +308,58 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 persist()
                 return "\n".join(replies)
 
+        async def summary_text(scheduled: bool) -> str:
+            """The daily summary. Scheduled runs record the books check (it counts toward the
+            capital-step criteria) and become the baseline for tomorrow's 'Today' line;
+            on-demand /summary runs change neither."""
+            last = store.load_value("last_summary") or {}
+            trips = sum(b.round_trips for b in bots)
+            total_now = sum(coin_equity(b, sleeves) for b in bots) + reserve
+            realized_now = sum((pnl_parts(b, sleeves)[1] for b in bots), Decimal(0))
+            now_ms = int(time.time() * 1000)
+            title = "Daily summary" if scheduled else "Summary"
+            text = status_message(title, bots, reserve, config.mode, twins, sleeves, twin_sleeves) + "\n"
+            since = "Today" if scheduled else "Since the daily summary"
+            if last:
+                if "equity" in last:  # the result since the last summary, money added in between left out
+                    entries = (store.load_value("capital_history") or {}).get("entries", [])
+                    added = capital_at(entries, now_ms) - capital_at(entries, last["ts"])
+                    day = total_now - Decimal(last["equity"]) - added
+                    text += f"\n📆 {since}: <b>{signed(day)} USDT</b> ({pct(day / total_now)})"
+                    if "realized" in last:
+                        text += f" · locked in {signed(realized_now - Decimal(last['realized']))}"
+                text += f"\n🔁 {trips - last['round_trips']:,} round trips since {'yesterday' if scheduled else 'the daily summary'}"
+            if live:
+                async with lock:  # never check in the middle of a trading step
+                    try:
+                        problems = await check_books(client.exchange, bots)
+                        if sleeves:
+                            problems += await check_shorts(live_futures, sleeves)
+                    except Exception as e:
+                        problems = [f"books check failed: {e}"]
+                if scheduled:
+                    checks = store.load_value("books_checks") or {"entries": []}
+                    checks["entries"] = (checks["entries"] + [[now_ms, problems]])[-60:]
+                    store.save({}, {"books_checks": checks})
+                text += ("\n✅ Books match MEXC" if not problems
+                         else "\n⚠️ <b>BOOKS MISMATCH - please check:</b>\n"
+                         + "\n".join(html_escape(p) for p in problems))
+            if scheduled:
+                store.save({}, {"last_summary": {"date": datetime.now(timezone.utc).date().isoformat(),
+                                                 "round_trips": trips, "equity": str(total_now), "ts": now_ms,
+                                                 "realized": str(realized_now)}})
+            return text
+
         async def daily_summary() -> None:
             while True:
-                now = datetime.now(timezone.utc)
-                last = store.load_value("last_summary") or {}
-                if now.hour == config.telegram.daily_summary_utc_hour and last.get("date") != now.date().isoformat():
-                    trips = sum(b.round_trips for b in bots)
-                    total_now = sum(coin_equity(b, sleeves) for b in bots) + reserve
-                    realized_now = sum((pnl_parts(b, sleeves)[1] for b in bots), Decimal(0))
-                    now_ms = int(time.time() * 1000)
-                    text = status_message("Daily summary", bots, reserve, config.mode, twins, sleeves, twin_sleeves) + "\n"
-                    if last:
-                        if "equity" in last:  # the day's result, with money added in between left out
-                            entries = (store.load_value("capital_history") or {}).get("entries", [])
-                            added = capital_at(entries, now_ms) - capital_at(entries, last["ts"])
-                            day = total_now - Decimal(last["equity"]) - added
-                            text += f"\n📆 Today: <b>{signed(day)} USDT</b> ({pct(day / total_now)})"
-                            if "realized" in last:
-                                text += f" · locked in {signed(realized_now - Decimal(last['realized']))}"
-                        text += f"\n🔁 {trips - last['round_trips']:,} round trips since yesterday"
-                    if live:
-                        async with lock:  # never check in the middle of a trading step
-                            try:
-                                problems = await check_books(client.exchange, bots)
-                                if live and sleeves:
-                                    problems += await check_shorts(live_futures, sleeves)
-                            except Exception as e:
-                                problems = [f"books check failed: {e}"]
-                        checks = store.load_value("books_checks") or {"entries": []}
-                        checks["entries"] = (checks["entries"] + [[int(time.time() * 1000), problems]])[-60:]
-                        store.save({}, {"books_checks": checks})
-                        text += ("\n✅ Books match MEXC" if not problems
-                                 else "\n⚠️ <b>BOOKS MISMATCH - please check:</b>\n"
-                                 + "\n".join(html_escape(p) for p in problems))
-                    bridge.notify(text, html=True)
-                    store.save({}, {"last_summary": {"date": now.date().isoformat(), "round_trips": trips,
-                                                     "equity": str(total_now), "ts": now_ms,
-                                                     "realized": str(realized_now)}})
+                try:
+                    now = datetime.now(timezone.utc)
+                    last = store.load_value("last_summary") or {}
+                    if now.hour == config.telegram.daily_summary_utc_hour and last.get("date") != now.date().isoformat():
+                        bridge.notify(await summary_text(scheduled=True), html=True)
+                        log.info("daily summary sent")
+                except Exception:  # a reporting problem must never stop trading
+                    log.exception("daily summary failed - retrying in a minute")
                 await asyncio.sleep(60)
 
         record_equity()  # baseline at every start, so reviews have a starting value
