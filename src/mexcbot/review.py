@@ -591,6 +591,15 @@ def daily_results(store: StateStore, now: int, days: int = 7, hour_utc: int = 7,
     return results
 
 
+def window_result(store: StateStore, now: int, days: int = 7, hour_utc: int = 7,
+                  current: tuple[Decimal, Decimal] | None = None) -> PeriodResult | None:
+    """The whole span of daily_results in one figure (its realized part is known even when
+    some of the early days' parts are not)."""
+    points = equity_points(store, now, current)
+    entries = (store.load_value("capital_history") or {}).get("entries", [])
+    return result_between(points, entries, day_start(now, hour_utc) - (days - 1) * DAY_MS, now)
+
+
 def period_results(store: StateStore, now: int, hour_utc: int = 7,
                    current: tuple[Decimal, Decimal] | None = None) -> list[tuple[str, PeriodResult]]:
     """Today, this week (from Monday) and this month (from the 1st) so far, with the same
@@ -609,7 +618,8 @@ def period_results(store: StateStore, now: int, hour_utc: int = 7,
     return out
 
 
-def daily_html(results: list[PeriodResult], mode: str, hour_utc: int, capital: Decimal, days: int = 7) -> str:
+def daily_html(results: list[PeriodResult], mode: str, hour_utc: int, capital: Decimal, days: int = 7,
+               window: PeriodResult | None = None) -> str:
     out = [f"<b>📈 Daily profit · {escape(mode.upper())}</b>",
            f"<i>Last {days} days · each day starts at {hour_utc:02d}:00 UTC</i>"]
     if not results:
@@ -617,22 +627,22 @@ def daily_html(results: list[PeriodResult], mode: str, hour_utc: int, capital: D
     lines = [pnl_header("Day")]
     for r in results:
         label = "Today" if r.today else _date(r.start_ms) + ("*" if r.from_start else "")
-        lines.append(pnl_row(label, r.pnl, r.pct, r.realized))
-    total = sum((r.pnl for r in results), Decimal(0))
+        lines.append(pnl_row(label, r.pnl, r.realized))
+    total = sum((r.pnl for r in results), Decimal(0))  # the days chain, so this equals window.pnl
     known = [r.realized for r in results if r.realized is not None]
+    realized = window.realized if window else sum(known, Decimal(0)) if len(known) == len(results) else None
     lines.append("─" * 34)
-    lines.append(pnl_row("Total", total, total / capital if capital else None,
-                         sum(known, Decimal(0)) if len(known) == len(results) else None))
+    lines.append(pnl_row("Total", total, realized))
     out += ["", _pre(lines),
-            "<i>P/L is the change in the bot's value, including price moves of the coins it holds. "
-            "Locked is profit from completed trades. Money added to the bot is left out.</i>"]
+            "<i>Realized is profit from completed trades. Unreal. is the change in value of the coins "
+            "and shorts still open. Money added to the bot is left out.</i>"]
     notes = []
+    if capital:
+        notes.append(f"Total {pct(total / capital)} of the {usdt(capital)} USDT invested")
     if any(r.from_start for r in results):
         notes.append("* from when the bot started")
     if len(known) < len(results):
-        notes.append("- locked-in profit was not tracked yet")
-    if total and capital:
-        notes.append(f"Total % is of the {usdt(capital)} USDT invested")
+        notes.append("- realized profit was not tracked yet")
     if notes:
         out.append("<i>" + escape(" · ".join(notes)) + "</i>")
     return "\n".join(out)

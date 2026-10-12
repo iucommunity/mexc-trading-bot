@@ -221,7 +221,11 @@ def test_daily_html_is_phone_width(store):
     import re
     from mexcbot.review import daily_html, daily_results
     now = daily_store(store)
-    html = daily_html(daily_results(store, now, 7, 7, current=(D(1015), D(10))), "live", 7, D(1000))
+    from mexcbot.review import window_result
+    window = window_result(store, now, 7, 7, current=(D(1015), D(10)))
+    assert (window.pnl, window.realized) == (D(15), D(10))  # the days add up to the window
+    html = daily_html(daily_results(store, now, 7, 7, current=(D(1015), D(10))), "live", 7, D(1000), 7, window)
+    assert "Total     +15.00   +10.00    +5.00" in html
     for part in ("Daily profit · LIVE", "07:00 UTC", "Today", "*", "+15.00", "+1.50%", "+10.00", "1,000.00 USDT invested"):
         assert part in html, part
     for block in re.findall(r"<pre>(.*?)</pre>", html, re.S):

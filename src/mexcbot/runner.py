@@ -28,7 +28,7 @@ from mexcbot.grid.short import ShortSleeve, SleeveState
 from mexcbot.notify.format import event_html, pct, signed, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
-from mexcbot.review import PeriodResult, capital_at, daily_html, daily_results, period_results
+from mexcbot.review import PeriodResult, capital_at, daily_html, daily_results, period_results, window_result
 from mexcbot.store import StateStore
 
 log = logging.getLogger("mexcbot.runner")
@@ -89,9 +89,11 @@ def status_message(title: str, bots: list[GridBot], reserve: Decimal, mode: Mode
             coin["short"] = {"contracts": sleeve.contracts, "entry": sleeve.entry}
             coin["flags"].append("short open")
         coins.append(coin)
-    rows = [(label + ("*" if r.from_start else ""), r.pnl, r.pct, r.realized) for label, r in periods or []]
-    note = f"Day from {hour_utc:02d}:00 UTC · week from Monday · month from the 1st"
-    if any(r.from_start for _, r in periods or []):
+    periods = periods or []
+    rows = [(label + ("*" if r.from_start else ""), r.pnl, r.realized) for label, r in periods]
+    note = (" · ".join(f"{label} {pct(r.pct)}" for label, r in periods)
+            + f"\nDay from {hour_utc:02d}:00 UTC · week from Monday · month from the 1st")
+    if any(r.from_start for _, r in periods):
         note += " · * since the bot started"
     return status_html(title, mode.value, start, total, twin_total, coins, rows, note)
 
@@ -295,9 +297,11 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             hour = config.telegram.daily_summary_utc_hour
             if command in DAILY_PROFIT:
                 now_ms = int(time.time() * 1000)
-                days = daily_results(store, now_ms, 7, hour, current_values())
+                current = current_values()
+                days = daily_results(store, now_ms, 7, hour, current)
+                window = window_result(store, now_ms, 7, hour, current)
                 entries = (store.load_value("capital_history") or {}).get("entries", [])
-                return daily_html(days, config.mode.value, hour, capital_at(entries, now_ms)), True
+                return daily_html(days, config.mode.value, hour, capital_at(entries, now_ms), 7, window), True
             async with lock:
                 if command == "/status":
                     periods = period_results(store, int(time.time() * 1000), hour, current_values())
