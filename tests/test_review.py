@@ -191,3 +191,40 @@ def test_review_html_is_sectioned_escaped_and_phone_width(store):
     for block in re.findall(r"<pre>(.*?)</pre>", html, re.S):
         for line in block.split(chr(10)):
             assert len(line) <= 34, line
+
+
+def daily_store(store):
+    """Bot starts mid-day 97 with 500, gets +500 on day 98; days start at 07:00 UTC."""
+    h, m = 3_600_000, 60_000
+    store.save({}, {"capital_history": {"entries": [[97 * DAY_MS + 12 * h, "500"], [98 * DAY_MS + 20 * h, "1000"]]}})
+    store.record_equity(97 * DAY_MS + 12 * h, "500", {"realized": "0"})
+    store.record_equity(98 * DAY_MS + 7 * h + m, "510", {"realized": "4"})  # day 97: +10, 4 locked in
+    store.record_equity(98 * DAY_MS + 20 * h, "1012", {"realized": "5"})  # +500 added, +2 earned
+    store.record_equity(99 * DAY_MS + 7 * h + m, "1020", {"realized": "9"})  # day 98: +10, 5 locked in
+    return 100 * DAY_MS + 10 * h  # now: 3 hours into day 100
+
+
+def test_daily_results_add_up_and_leave_deposits_out(store):
+    from mexcbot.review import daily_results
+    now = daily_store(store)
+    days = daily_results(store, now, 7, 7, current=(D(1015), D(10)))
+    assert [(d.pnl, d.realized, d.from_start, d.today) for d in days] == [
+        (D(10), D(4), True, False),  # day 97, from the bot's start
+        (D(10), D(5), False, False),  # day 98, the +500 left out
+        (D(0), D(0), False, False),  # day 99, nothing recorded after its start
+        (D(-5), D(1), False, True),  # today so far, from the live value
+    ]
+    assert days[0].pct == D("0.02") and days[1].pct == D(10) / D(1010)
+
+
+def test_daily_html_is_phone_width(store):
+    import re
+    from mexcbot.review import daily_html, daily_results
+    now = daily_store(store)
+    html = daily_html(daily_results(store, now, 7, 7, current=(D(1015), D(10))), "live", 7, D(1000))
+    for part in ("Daily profit · LIVE", "07:00 UTC", "Today", "*", "+15.00", "+1.50%", "+10.00", "1,000.00 USDT invested"):
+        assert part in html, part
+    for block in re.findall(r"<pre>(.*?)</pre>", html, re.S):
+        for line in block.split(chr(10)):
+            assert len(line) <= 34, line
+    assert "Nothing recorded yet" in daily_html([], "live", 7, D(0))

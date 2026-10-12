@@ -513,5 +513,90 @@ async def available_for_plan(config: BotConfig, store: StateStore) -> Decimal | 
     return account - in_grids - config.capital_plan.buffer_usdt
 
 
+# ----- daily results -------------------------------------------------------------------
+
+SUMMARY_GRACE_MS = 10 * 60_000  # the daily summary records equity a minute or so after its hour
+
+
+@dataclass
+class DayResult:
+    start_ms: int
+    pnl: Decimal
+    pct: Decimal
+    realized: Decimal | None  # part of pnl locked in by completed trades; None before it was tracked
+    today: bool  # the day in progress
+    from_start: bool  # the bot started during this day
+
+
+def daily_results(store: StateStore, now: int, days: int = 7, hour_utc: int = 7,
+                  current: tuple[Decimal, Decimal] | None = None) -> list[DayResult]:
+    """The result of each of the last `days` trading days, oldest first. A trading day runs from
+    one daily summary to the next (hour_utc to hour_utc), so the days add up and match the
+    summaries; the last one is the day in progress. Money added to the bot is left out.
+    current = (equity, realized) right now, so today is not stuck at the last hourly record."""
+    points = [(ts, Decimal(total), Decimal(d["realized"]) if "realized" in d else None)
+              for ts, total, d in store.equity_between(0, now)]
+    if current is not None:
+        points.append((now, current[0], current[1]))
+    entries = (store.load_value("capital_history") or {}).get("entries", [])
+
+    def last_at(ms: int):
+        found = None
+        for p in points:
+            if p[0] > ms:
+                break
+            found = p
+        return found
+
+    today_start = now - (now - hour_utc * 3_600_000) % DAY_MS
+    results = []
+    for k in range(days - 1, -1, -1):
+        start = today_start - k * DAY_MS
+        end_bound = now if k == 0 else start + DAY_MS + SUMMARY_GRACE_MS
+        p0, from_start = last_at(start + SUMMARY_GRACE_MS), False
+        if p0 is None:  # the bot started during this day (or later)
+            p0 = next((p for p in points if start < p[0] <= end_bound), None)
+            if p0 is None:
+                continue
+            from_start = True
+        p1 = last_at(end_bound)
+        deposits = capital_at(entries, p1[0]) - capital_at(entries, p0[0])
+        pnl = p1[1] - p0[1] - deposits
+        base = p0[1] + deposits
+        realized = p1[2] - p0[2] if p0[2] is not None and p1[2] is not None else None
+        results.append(DayResult(start, pnl, pnl / base if base else Decimal(0), realized, k == 0, from_start))
+    return results
+
+
+def daily_html(results: list[DayResult], mode: str, hour_utc: int, capital: Decimal, days: int = 7) -> str:
+    out = [f"<b>📈 Daily profit · {escape(mode.upper())}</b>",
+           f"<i>Last {days} days · each day starts at {hour_utc:02d}:00 UTC</i>"]
+    if not results:
+        return "\n".join(out + ["", "Nothing recorded yet."])
+    lines = [f"{'Day':<7}{'P/L':>10}{'%':>8}{'Locked':>9}"]
+    for r in results:
+        label = "Today" if r.today else _date(r.start_ms) + ("*" if r.from_start else "")
+        locked = signed(r.realized) if r.realized is not None else "-"
+        lines.append(f"{label:<7}{signed(r.pnl):>10}{pct(r.pct):>8}{locked:>9}")
+    total = sum((r.pnl for r in results), Decimal(0))
+    known = [r.realized for r in results if r.realized is not None]
+    total_locked = signed(sum(known, Decimal(0))) if len(known) == len(results) else "-"
+    lines.append("─" * 34)
+    lines.append(f"{'Total':<7}{signed(total):>10}{pct(total / capital) if capital else '':>8}{total_locked:>9}")
+    out += ["", _pre(lines),
+            "<i>P/L is the change in the bot's value, including price moves of the coins it holds. "
+            "Locked is profit from completed trades. Money added to the bot is left out.</i>"]
+    notes = []
+    if any(r.from_start for r in results):
+        notes.append("* from when the bot started")
+    if len(known) < len(results):
+        notes.append("- locked-in profit was not tracked yet")
+    if total and capital:
+        notes.append(f"Total % is of the {usdt(capital)} USDT invested")
+    if notes:
+        out.append("<i>" + escape(" · ".join(notes)) + "</i>")
+    return "\n".join(out)
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)

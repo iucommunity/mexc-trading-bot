@@ -18,11 +18,11 @@ def usdt(x: Decimal) -> str:
 
 
 def signed(x: Decimal) -> str:
-    return f"{x:+,.2f}"
+    return f"{Decimal(x).quantize(Decimal('0.01')) + 0:+,.2f}"  # + 0 turns -0.00 into +0.00
 
 
 def pct(x: Decimal) -> str:
-    return f"{x * 100:+.2f}%"
+    return f"{Decimal(x * 100).quantize(Decimal('0.01')) + 0:+.2f}%"
 
 
 def price(x: Decimal | None) -> str:

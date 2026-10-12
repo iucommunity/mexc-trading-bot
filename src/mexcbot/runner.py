@@ -28,19 +28,21 @@ from mexcbot.grid.short import ShortSleeve, SleeveState
 from mexcbot.notify.format import event_html, pct, signed, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
-from mexcbot.review import capital_at
+from mexcbot.review import capital_at, daily_html, daily_results
 from mexcbot.store import StateStore
 
 log = logging.getLogger("mexcbot.runner")
 
-HELP = (
-    "Commands:\n"
-    "/status - equity, profit and each pair's state\n"
-    "/summary - the daily summary now (with a books check)\n"
-    "/pause - cancel all orders, keep the coins\n"
-    "/resume - rebuild the grids (after /pause or /stop)\n"
-    "/stop - KILL SWITCH: cancel all orders and sell the bot's coins to USDT"
-)
+COMMANDS = [  # also registered as the Telegram command menu
+    ("status", "equity, profit and each pair's state"),
+    ("summary", "the daily summary now (with a books check)"),
+    ("daily_profit", "profit of each of the last 7 days"),
+    ("pause", "cancel all orders, keep the coins"),
+    ("resume", "rebuild the grids (after /pause or /stop)"),
+    ("stop", "KILL SWITCH: cancel all orders and sell the bot's coins to USDT"),
+]
+HELP = "Commands:\n" + "\n".join(f"/{name} - {text}" for name, text in COMMANDS)
+DAILY_PROFIT = ("/daily_profit", "/daily-profit", "/daily")  # Telegram commands can't have '-'
 
 
 TWIN_KEY = "twin:"  # state key prefix of the simulated twin grids
@@ -280,6 +282,14 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 return HELP
             if command == "/summary":
                 return await summary_text(scheduled=False), True
+            if command in DAILY_PROFIT:
+                now_ms = int(time.time() * 1000)
+                total_now = sum(coin_equity(b, sleeves) for b in bots) + reserve
+                realized_now = sum((pnl_parts(b, sleeves)[1] for b in bots), Decimal(0))
+                hour = config.telegram.daily_summary_utc_hour
+                days = daily_results(store, now_ms, 7, hour, (total_now, realized_now))
+                entries = (store.load_value("capital_history") or {}).get("entries", [])
+                return daily_html(days, config.mode.value, hour, capital_at(entries, now_ms)), True
             async with lock:
                 if command == "/status":
                     return status_message("MEXC Bot", bots, reserve, config.mode, twins, sleeves, twin_sleeves), True
@@ -312,6 +322,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             """The daily summary. Scheduled runs record the books check (it counts toward the
             capital-step criteria) and become the baseline for tomorrow's 'Today' line;
             on-demand /summary runs change neither."""
+            if scheduled:
+                record_equity()  # an exact value at the day boundary for /daily_profit
             last = store.load_value("last_summary") or {}
             trips = sum(b.round_trips for b in bots)
             total_now = sum(coin_equity(b, sleeves) for b in bots) + reserve
@@ -389,7 +401,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                     bridge.notify(status_message("Bot started", bots, reserve, config.mode, twins, sleeves, twin_sleeves)
                                   + "\n\nSend /help for commands.", html=True)
                     tasks.create_task(bridge.run_sender())
-                    tasks.create_task(bridge.run_commands(handle_command))
+                    tasks.create_task(bridge.run_commands(handle_command, COMMANDS))
                     tasks.create_task(daily_summary())
         finally:
             persist()

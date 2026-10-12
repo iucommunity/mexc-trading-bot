@@ -126,12 +126,13 @@ rebuilt around the current price. Lowering capital is not automatic.
 - **Pre-flight.** Live mode refuses to start if the account cannot fund the grids, and the
   short side requires hedge position mode.
 
-**Telegram** (from your chat only):
+**Telegram** (from your chat only; type `/` in the chat for the menu):
 
 | Command | Effect |
 |---|---|
 | `/status` | equity, profit (realized / unrealized), and each pair's value, P/L, price, trades and open short |
 | `/summary` | the daily summary right now, with a fresh books check (does not replace the 07:00 one) |
+| `/daily_profit` | profit of each of the last 7 days (07:00→07:00 UTC, like the daily summary), with the part locked in and a total; `/daily-profit` and `/daily` work too |
 | `/pause` | cancel all orders and close shorts; keep the coins |
 | `/resume` | rebuild the grids after `/pause` or `/stop` |
 | `/stop` | kill switch: cancel everything, sell the bot's coins to USDT, close shorts; no automatic restart |

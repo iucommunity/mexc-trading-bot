@@ -179,3 +179,23 @@ def test_status_layout_is_aligned_and_escaped():
             assert len(visible) <= 34, visible  # fits a phone screen without wrapping
     assert price(D("0.0000123")) == "0.000012" and price(D("2.5")) == "2.5"
     assert "&lt;" in status_html("a<b", "live", D(1), D(1), None, [])
+
+
+async def test_command_menu_is_registered_before_polling():
+    import asyncio
+
+    import pytest
+
+    class MenuClient(FakeClient):
+        calls = []
+
+        async def call(self, method, **params):
+            self.calls.append((method, params))
+
+        async def get_updates(self, offset):
+            raise asyncio.CancelledError
+
+    bridge = TelegramBridge(MenuClient(), "42")
+    with pytest.raises(asyncio.CancelledError):
+        await bridge.run_commands(echo, [("daily_profit", "profit of each day")])
+    assert MenuClient.calls == [("setMyCommands", {"commands": [{"command": "daily_profit", "description": "profit of each day"}]})]

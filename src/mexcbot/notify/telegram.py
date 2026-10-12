@@ -90,7 +90,12 @@ class TelegramBridge:
                     log.warning("telegram send failed (attempt %d): %s", attempt + 1, e)
                     await asyncio.sleep(min(60, 5 * 2**attempt))
 
-    async def run_commands(self, handler: CommandHandler) -> None:
+    async def run_commands(self, handler: CommandHandler, menu: list[tuple[str, str]] | None = None) -> None:
+        if menu:  # the list shown when typing "/" in the chat
+            try:
+                await self.client.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in menu])
+            except TelegramError as e:
+                log.warning("could not set the telegram command menu: %s", e)
         offset = None
         while True:
             try:
