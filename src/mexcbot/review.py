@@ -174,6 +174,9 @@ def plan_step(config: BotConfig, store: StateStore, growth: Decimal, available: 
         return (f"Split now {now} (target {goal}). Phase 1: grow {'/'.join(info.growing)} "
                 f"by about {info.gap:.0f} USDT in total to reach the target; next step +{info.step:.0f} USDT "
                 f"(capital_usdt {info.capital_from:.0f} -> {info.capital_from + info.step:.0f}).{money}")
+    if len(info.goal) == 1:  # a single pair: just grow it
+        return (f"Next step +{info.step:.0f} USDT for {info.goal[0][0]} "
+                f"(capital_usdt {info.capital_from:.0f} -> {info.capital_from + info.step:.0f}).{money}")
     return (f"Split now {now} (target {goal}). Phase 2: target reached - next step grows all pairs together "
             f"by about {info.step:.0f} USDT in the target split (switch fixed budgets to weights; tell Claude).{money}")
 
@@ -425,7 +428,7 @@ def review_html(r: Review) -> str:
                 block.append(row("To go", usdt(p.gap), "USDT"))
                 block.append(row("Next step", f"+{p.step:,.0f}", "USDT"))
             elif p.phase == 2:
-                block.append(row("Phase 2", f"+{p.step:,.0f}", "all coins"))
+                block.append(row("Next step", f"+{p.step:,.0f}", "USDT" if len(p.goal) == 1 else "all coins"))
             if p.available is not None:
                 block.append(row("Available", usdt(max(p.available, Decimal(0))), "USDT"))
                 block.append(row("Kept out", usdt(p.buffer), "USDT"))

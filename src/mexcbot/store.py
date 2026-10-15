@@ -64,6 +64,9 @@ class StateStore:
         row = self.db.execute("SELECT state FROM bot_state WHERE symbol = ?", (symbol,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def saved_symbols(self) -> list[str]:
+        return [row[0] for row in self.db.execute("SELECT symbol FROM bot_state ORDER BY symbol")]
+
     def load_value(self, key: str) -> dict | None:
         row = self.db.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         return json.loads(row[0]) if row else None

@@ -196,3 +196,41 @@ async def test_short_unrealized_tracks_the_mark():
     assert sleeve.unrealized() == expected > 0
     await sleeve.close("test")
     assert sleeve.unrealized() == 0 and sleeve.realized > 0
+
+
+async def test_retire_closes_the_short_and_leaves_only_usdt():
+    from mexcbot.runner import retire_pair
+    bot, broker, futures, sleeve = await waiting_grid_with_sleeve()
+    await sleeve.after_grid_step()
+    assert sleeve.state is SleeveState.OPEN
+    broker.move("95")  # the short is in profit
+    await retire_pair(bot, sleeve)
+    assert sleeve.state is SleeveState.FLAT and futures.free < D("0.01") and not futures.positions
+    assert bot.state is GridState.STOPPED and bot.manual_stop and bot.base == 0
+    assert bot.quote > BUDGET  # margin and the short's profit are back in spot
+
+
+async def test_retire_sells_a_running_grid_without_a_short():
+    from mexcbot.runner import retire_pair
+    bot, broker, exchange = await started_bot()
+    assert bot.state is GridState.RUNNING and bot.orders and bot.base > 0
+    await retire_pair(bot, None)
+    assert bot.state is GridState.STOPPED and not bot.orders
+    assert bot.base < bot.market.min_amount  # only dust too small to sell is left
+    assert not exchange.orders  # nothing left open on the exchange
+
+
+def test_pairs_removed_without_retiring_are_reported(tmp_path):
+    from mexcbot.config import BotConfig
+    from mexcbot.runner import unmanaged_pairs
+    from mexcbot.store import StateStore
+    store = StateStore(tmp_path / "state.db")
+    store.save({"ENA/USDT": {"state": "running", "orders": {"1": {}}},  # still configured
+                "BTC/USDT": {"state": "stopped", "orders": {}, "base": "0.0000001"},  # retired: dust only
+                "ETH/USDT": {"state": "waiting", "orders": {}, "base": "0"},  # removed while waiting
+                "SOL/USDT": {"state": "stopped", "orders": {}, "base": "0"},
+                "short:SOL/USDT": {"state": "open"},  # removed with its short open
+                "twin:ETH/USDT": {"state": "waiting"}})
+    config = BotConfig.model_validate({"mode": "live", "capital_usdt": 500, "pairs": {"ENA/USDT": {"weight": 1}}})
+    assert unmanaged_pairs(store, config) == ["ETH/USDT", "SOL/USDT"]
+    store.close()

@@ -245,3 +245,14 @@ def test_period_results_today_week_and_month(store):
     for label in ("Week", "Month"):  # both began before the bot did: everything since its start, +500 left out
         r = periods[label]
         assert (r.pnl, r.realized, r.from_start, r.pct) == (D(15), D(10), True, D("0.015"))
+
+
+def test_plan_with_a_single_pair_just_grows_it(store):
+    from mexcbot.review import plan_step
+    config = BotConfig.model_validate({
+        "mode": "live", "capital_usdt": 1000, "pairs": {"ENA/USDT": {"weight": 100}},
+        "capital_plan": {"target_split": {"ENA/USDT": 100}, "buffer_usdt": 1000}})
+    store.save({"ENA/USDT": {"quote": "2900", "base": "0", "last_price": "1", "state": "running",
+                             "retired_round_trips": 0, "engine": None, "orders": {}}})
+    text = plan_step(config, store, D(1000), available=D(2386))
+    assert text.startswith("Next step +") and "for ENA" in text and "Phase" not in text and "2386" in text

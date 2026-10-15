@@ -199,6 +199,24 @@ async def cmd_review(config_path: str, send: bool, days: int, settings: bool) ->
     return 0
 
 
+async def cmd_retire(config_path: str, symbols: list[str], confirm_live: bool) -> int:
+    from mexcbot.runner import retire_pairs
+
+    config = load_config(config_path)
+    secrets = Secrets()
+    validate_runtime(config, secrets)
+    if not confirm_live:
+        raise ConfigError("retire sells the pairs' coins and closes their shorts on MEXC. "
+                          "Stop the bot first, then re-run with --confirm-live.")
+    setup_logging(config.log_dir, config.log_level)
+    log.warning("retiring %s: closing shorts, cancelling orders, selling coins to USDT", ", ".join(symbols))
+    for line in await retire_pairs(config, secrets, symbols):
+        log.info(line)
+        print(line)
+    print("Done. Now remove these pairs from config.yaml and start the bot.")
+    return 0
+
+
 async def cmd_futures_selftest(config_path: str) -> int:
     """Prove futures access: move 15 USDT to futures, place and cancel one unfillable short
     (20% above market), and move the USDT back."""
@@ -396,6 +414,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("telegram-setup", help="find your Telegram chat id and send a test message")
     sub.add_parser("live-selftest", help="place and cancel one tiny unfillable order on MEXC")
     sub.add_parser("futures-selftest", help="check futures access with one unfillable short, then clean up")
+    rt = sub.add_parser("retire", help="close pairs for good (short, orders, coins to USDT) before removing them")
+    rt.add_argument("symbols", nargs="+", help="e.g. BTC/USDT ETH/USDT")
+    rt.add_argument("--confirm-live", action="store_true", help="required: this trades real money")
     rv = sub.add_parser("review", help="weekly review: results, twin, books, settings, capital step")
     rv.add_argument("--send", action="store_true", help="send it to Telegram")
     rv.add_argument("--days", type=int, default=7)
@@ -431,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
         "telegram-setup": cmd_telegram_setup,
         "live-selftest": lambda: cmd_live_selftest(args.config),
         "futures-selftest": lambda: cmd_futures_selftest(args.config),
+        "retire": lambda: cmd_retire(args.config, args.symbols, args.confirm_live),
         "review": lambda: cmd_review(args.config, args.send, args.days, not args.no_settings_check),
     }[args.command]()
     try:

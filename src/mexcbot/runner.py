@@ -13,6 +13,7 @@ import time
 from html import escape as html_escape
 from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Callable
 
 import ccxt.async_support as ccxt
@@ -138,6 +139,10 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             paper_exchange = (PaperExchange.from_dict(markets, saved) if saved
                               else PaperExchange(markets, {"USDT": config.capital_usdt}))
             broker = PaperBroker(client, paper_exchange)
+
+        for symbol in unmanaged_pairs(store, config):
+            log.warning("%s is no longer in the config but still holds orders, coins or a short - put it back "
+                        "and run `mexcbot retire %s --confirm-live`, or close it on MEXC yourself", symbol, symbol)
 
         bots = []
         top_ups: dict[str, Decimal] = {}
@@ -451,6 +456,79 @@ async def seed_twin(twin: GridBot, live: GridBot, exchange: PaperExchange) -> No
     if twin.state is GridState.RUNNING and twin.engine:
         for slot in sorted(set(live.orders.values()) | set(live.pending)):
             await twin._place(twin.engine.slots[slot].next_order())
+
+
+def unmanaged_pairs(store: StateStore, config: BotConfig) -> list[str]:
+    """Saved pairs that left the config without being retired: their orders, coins or short
+    would otherwise sit on the exchange with nobody watching them."""
+    out = []
+    for symbol in store.saved_symbols():
+        if symbol.startswith((TWIN_KEY, SHORT_KEY)) or symbol in config.pairs:
+            continue
+        state = store.load_bot(symbol) or {}
+        short = store.load_bot(SHORT_KEY + symbol) or {}
+        if state.get("state") != "stopped" or state.get("orders") or short.get("state", "flat") != "flat":
+            out.append(symbol)
+    return out
+
+
+async def retire_pair(bot: GridBot, sleeve: ShortSleeve | None) -> str:
+    """Close a pair for good: its short first (the margin goes back to the grid), then the
+    grid's orders and coins (sold to USDT). The pair stays stopped."""
+    if sleeve and sleeve.state is not SleeveState.FLAT:
+        await sleeve.reconcile()  # settle an interrupted open or close first
+        await sleeve.close("pair retired")
+    return await bot.halt()
+
+
+async def retire_pairs(config: BotConfig, secrets: Secrets, symbols: list[str]) -> list[str]:
+    """Retire live pairs before they are taken out of the config (the bot must be stopped).
+    Each pair is saved as stopped with all of its money in USDT."""
+    if config.mode is not Mode.LIVE:
+        raise ConfigError("retire is for live mode; in paper mode just remove the pair")
+    if unknown := [s for s in symbols if s not in config.pairs]:
+        raise ConfigError(f"{', '.join(unknown)}: not in the config - retire a pair before removing it")
+    store = StateStore(state_path(config))
+    futures: LiveFuturesBroker | None = None
+    lines = []
+    try:
+        async with MexcClient(secrets) as client:
+            markets = await client.load_markets(symbols)
+            broker = LiveBroker(client)
+            for symbol in symbols:
+                saved = store.load_bot(symbol)
+                if not saved:
+                    lines.append(f"{symbol}: no saved state, nothing to close")
+                    continue
+                bot = GridBot(symbol, markets[symbol], config.grid_for(symbol), config.budget_for(symbol), broker)
+                bot.restore(saved)
+                broker.track(symbol, bot.orders)
+                sleeve: ShortSleeve | None = None
+
+                def save() -> None:
+                    states = {symbol: bot.to_dict()} | ({SHORT_KEY + symbol: sleeve.to_dict()} if sleeve else {})
+                    store.save(states, {}, list(bot.journal), [(symbol, ts, k, m) for ts, k, m in bot.events])
+                    bot.journal.clear()
+                    bot.events.clear()
+
+                if saved_short := store.load_bot(SHORT_KEY + symbol):
+                    if futures is None:
+                        futures = LiveFuturesBroker(secrets.mexc_api_key.get_secret_value(),
+                                                    secrets.mexc_api_secret.get_secret_value())
+                    sleeve = ShortSleeve(bot, futures, config.short_for(symbol))
+                    sleeve.restore(saved_short)
+                    sleeve.on_change = save  # saved before every exchange action, like the bot does
+                    # The other pairs' shorts share the futures account: never take their USDT.
+                    sleeve.peers = [sleeve] + [
+                        SimpleNamespace(state=SleeveState(state["state"])) for other in config.symbols
+                        if other != symbol and (state := store.load_bot(SHORT_KEY + other))]
+                lines.append(await retire_pair(bot, sleeve))
+                save()
+    finally:
+        if futures:
+            await futures.close()
+        store.close()
+    return lines
 
 
 async def preflight_live(bots: list[GridBot], broker: LiveBroker, client: MexcClient, top_up: Decimal) -> None:
