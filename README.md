@@ -8,9 +8,10 @@ plus an optional small futures short in downtrends.
 
 ## Status
 
-Live on MEXC since 2026-10-10 on BTC/USDT, ETH/USDT and ENA/USDT, with the short side enabled.
-Capital grows in weekly steps toward a 40/30/30 (ENA/BTC/ETH) split, each step only after the
-weekly review's checks pass. See `research/` for how the design was chosen and tested.
+Live on MEXC since 2026-10-10, with the short side enabled. Since 2026-10-15 the bot trades
+ENA/USDT only: BTC/USDT and ETH/USDT were retired and their money moved to ENA. Capital can
+grow in weekly steps, each only after the weekly review's checks pass and with the owner's OK.
+See `research/` for how the design was chosen and tested.
 
 ## How it trades
 
@@ -60,6 +61,7 @@ copy .env.example .env                 # API keys and Telegram token (git-ignore
 | `mexcbot check` | config, MEXC connectivity, API key and balances |
 | `mexcbot live-selftest` | places one tiny spot order 20% below market (cannot fill) and cancels it |
 | `mexcbot futures-selftest` | moves 15 USDT to futures, places and cancels one unfillable short, moves it back |
+| `mexcbot retire PAIR... --confirm-live` | closes pairs for good before removing them from the config: closes the short, cancels the orders, sells the coins to USDT (stop the bot first) |
 | `mexcbot telegram-setup` | finds your Telegram chat id and sends a test message |
 | `mexcbot run [--confirm-live]` | runs the bot (paper by default; live needs the flag) |
 | `mexcbot status` | saved state, recent events and fills, without contacting the exchange |
@@ -109,8 +111,11 @@ Run them as `.\.venv\Scripts\python -m mexcbot <command>`.
 | `capital_plan.step_days` / `buffer_usdt` | 7 / 0 | Minimum days per capital step; USDT always kept outside the bot |
 | `telegram.daily_summary_utc_hour` | 7 | When the daily summary is sent |
 
-The live setup runs BTC and ETH by weight, ENA with a fixed budget plus handed-over coins and a
-safer short (`size: 0.25`, `stop_pct: 15`), and a 40/30/30 capital plan with a 1,000 USDT buffer.
+The live setup runs ENA alone (weight 100) with the coins it took over, a safer short
+(`size: 0.25`, `stop_pct: 15`), and weekly capital steps that keep a 1,000 USDT buffer outside
+the bot. To drop a pair: stop the bot, run `mexcbot retire PAIR --confirm-live`, remove the
+pair from `config.yaml` (moving its USDT to another pair by raising `capital_usdt`), and start
+the bot. A pair removed without retiring is reported at start-up.
 
 **Changing capital:** raise `capital_usdt` and restart the task. Running grids are topped up and
 rebuilt around the current price. Lowering capital is not automatic.
