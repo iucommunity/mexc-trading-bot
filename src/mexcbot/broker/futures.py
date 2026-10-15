@@ -106,7 +106,9 @@ class LiveFuturesBroker:
         return await self._market(symbol, "sell", contracts, leverage, reduce_only=False)
 
     async def close_short(self, symbol: str, contracts: int, leverage: int) -> ShortFill:
-        return await self._market(symbol, "buy", contracts, leverage, reduce_only=True)
+        # In hedge mode ccxt reads the side of a reduce-only order as the position's side:
+        # "sell" + reduceOnly is MEXC's "close short" (2); "buy" would be "close long" (4).
+        return await self._market(symbol, "sell", contracts, leverage, reduce_only=True)
 
     async def _market(self, symbol: str, side: str, contracts: int, leverage: int, reduce_only: bool) -> ShortFill:
         await self._markets()

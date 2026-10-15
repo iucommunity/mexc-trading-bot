@@ -134,3 +134,33 @@ async def test_restored_orders_are_tracked(broker):
     broker.ex.orders[oid].update(status="closed", filled=0.5, average=101.0)
     [fill] = await broker.poll_fills(SYMBOL)
     assert fill.order_id == oid
+
+
+async def test_short_close_is_sent_as_close_short_in_hedge_mode():
+    """ccxt maps a hedge-mode reduce-only "sell" to MEXC's close-short (2); a "buy" would be
+    close-long (4), which MEXC rejects with "Position is nonexistent or closed"."""
+    from mexcbot.broker.futures import LiveFuturesBroker
+
+    class FakeSwap:
+        def __init__(self):
+            self.sent = []
+
+        async def create_order(self, symbol, type, side, amount, price, params):
+            self.sent.append((side, dict(params)))
+            return {"id": "1"}
+
+        async def fetch_order(self, order_id, symbol):
+            return {"id": order_id, "filled": 4, "average": 2450.0, "fee": {"cost": 0.5}}
+
+        async def close(self):
+            pass
+
+    broker = LiveFuturesBroker("key", "secret")
+    await broker.ex.close()
+    broker.ex, broker._loaded = FakeSwap(), True
+    await broker.open_short("ETH/USDT", 4, 1)
+    fill = await broker.close_short("ETH/USDT", 4, 1)
+    (open_side, open_params), (close_side, close_params) = broker.ex.sent
+    assert open_side == "sell" and "reduceOnly" not in open_params and open_params["hedged"]
+    assert close_side == "sell" and close_params["reduceOnly"] and close_params["hedged"]
+    assert fill.contracts == 4 and fill.price == Decimal("2450")
