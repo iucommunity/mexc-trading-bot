@@ -205,3 +205,31 @@ async def test_command_menu_is_registered_before_polling():
     with pytest.raises(asyncio.CancelledError):
         await bridge.run_commands(echo, [("daily_profit", "profit of each day")])
     assert MenuClient.calls == [("setMyCommands", {"commands": [{"command": "daily_profit", "description": "profit of each day"}]})]
+
+
+def test_loss_alerts_fire_once_per_level_and_rearm_after_recovery():
+    from mexcbot.runner import loss_alert_levels
+    levels = [D(10), D(20)]
+    new, sent = loss_alert_levels(D(4), levels, set())
+    assert new == [] and sent == set()
+    new, sent = loss_alert_levels(D("10.5"), levels, sent)
+    assert new == [D(10)] and sent == {D(10)}
+    new, sent = loss_alert_levels(D(12), levels, sent)
+    assert new == []  # already announced
+    new, sent = loss_alert_levels(D(25), levels, sent)
+    assert new == [D(20)] and sent == {D(10), D(20)}
+    new, sent = loss_alert_levels(D(8), levels, sent)  # recovered under half of 20, not of 10
+    assert new == [] and sent == {D(10)}
+    new, sent = loss_alert_levels(D(21), levels, sent)
+    assert new == [D(20)]  # a new fall to 20% is announced again
+    assert loss_alert_levels(D(30), levels, set())[0] == [D(10), D(20)]  # a jump past both
+
+
+def test_loss_alert_message_is_phone_width():
+    import re
+    from mexcbot.notify.format import loss_alert_html
+    html = loss_alert_html(D(10), D("2601.20"), D("2901.33"), D("40"))
+    assert "more than 10% below" in html and "-300.13" in html and "-10.34%" in html and "-340.13" in html
+    for block in re.findall(r"<pre>(.*?)</pre>", html, re.S):
+        for line in block.split(chr(10)):
+            assert len(line) <= 34, line

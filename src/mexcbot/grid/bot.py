@@ -66,6 +66,7 @@ class GridBot:
         self.last_price: Decimal | None = None
         self._trend_cache: tuple[int, bool] | None = None  # (day number, uptrend?)
         self._uptrend: bool | None = None  # hysteresis state, None until first evaluated
+        self._trend_sma: Decimal | None = None  # the average behind the last trend decision
         # Drained by the runner: fills for the trade journal, notable events for logs/alerts.
         self.journal: list[Fill] = []
         self.events: list[tuple[int, str, str]] = []
@@ -187,6 +188,16 @@ class GridBot:
         if not trend.enabled or trend.on_downtrend == "ignore":
             return
         uptrend = await self.trend_ok()
+        crash = trend.crash_exit_pct
+        if uptrend and crash and self._trend_sma and self.last_price < self._trend_sma * (1 - crash / 100):
+            # A fast fall: don't keep buying all the way down to the stop-loss while waiting
+            # for the daily close. The trend counts as down until a daily close says otherwise.
+            self._event("crash_exit", f"price {self.last_price} fell {crash}% below its {trend.sma_days}-day "
+                                      f"average ({self.market.round_price(self._trend_sma)}) during the day",
+                        logging.WARNING)
+            self._uptrend = False
+            self._trend_cache = (self.broker.now_ms() // DAY_MS, False)
+            uptrend = False
         if uptrend and self.buys_paused:
             self.log.info("price is back above its %d-day average - rebuilding grid", trend.sma_days)
             await self._rebuild()
@@ -357,6 +368,7 @@ class GridBot:
             ok = True  # a brand-new listing: not enough history to judge, so allow trading
         else:
             close, sma = candles[-1].close, sma_close(candles, trend.sma_days)
+            self._trend_sma = Decimal(str(sma))
             band = float(trend.band_pct) / 100
             if self._uptrend:
                 ok = close >= sma * (1 - band)  # stay up until clearly below the average

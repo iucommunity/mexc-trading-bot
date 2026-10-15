@@ -89,6 +89,22 @@ def status_html(title: str, mode: str, start: Decimal, total: Decimal, twin_tota
     return "\n".join(lines)
 
 
+def loss_alert_html(level: Decimal, total: Decimal, capital: Decimal, realized: Decimal) -> str:
+    loss = total - capital
+    return "\n".join([
+        f"<b>⚠️ Loss alert: the bot is more than {level:g}% below the money put in</b>",
+        "<pre>" + escape("\n".join([
+            row("Value", usdt(total), "USDT"),
+            row("Put in", usdt(capital), "USDT"),
+            row("Loss", signed(loss), pct(loss / capital) if capital else ""),
+            row("Realized", signed(realized), "locked in"),
+            row("Unrealized", signed(loss - realized), "open"),
+        ])) + "</pre>",
+        "<i>The bot keeps trading with its guards (crash exit, stop-loss). Send /pause to cancel its "
+        "orders and keep the coins, /stop to sell everything - or do nothing and let the grid work.</i>",
+    ])
+
+
 def event_html(symbol: str, message: str) -> str:
     return f"🔔 <b>{escape(symbol)}</b>\n{escape(message)}"
 

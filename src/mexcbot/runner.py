@@ -26,7 +26,7 @@ from mexcbot.exchange import MexcClient
 from mexcbot.grid.bot import GridBot, GridState
 from mexcbot.grid.engine import GridError
 from mexcbot.grid.short import ShortSleeve, SleeveState
-from mexcbot.notify.format import event_html, pct, signed, status_html
+from mexcbot.notify.format import event_html, loss_alert_html, pct, signed, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
 from mexcbot.review import PeriodResult, capital_at, daily_html, daily_results, period_results, window_result
@@ -393,6 +393,25 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                     log.exception("daily summary failed - retrying in a minute")
                 await asyncio.sleep(60)
 
+        async def loss_watch() -> None:
+            """Warn (no trading) when the bot's value falls below the money put in."""
+            while True:
+                try:
+                    capital = sum((b.initial_budget for b in bots), Decimal(0)) + reserve
+                    total, realized = current_values()
+                    loss_pct = (capital - total) / capital * 100 if capital else Decimal(0)
+                    saved = store.load_value("loss_alerts") or {}
+                    sent = {Decimal(x) for x in saved.get("sent", [])}
+                    new, now_sent = loss_alert_levels(loss_pct, config.telegram.loss_alert_pcts, sent)
+                    if now_sent != sent:
+                        store.save({}, {"loss_alerts": {"sent": sorted(str(x) for x in now_sent)}})
+                    for level in new:
+                        log.warning("loss alert: %.1f%% below the money put in", loss_pct)
+                        bridge.notify(loss_alert_html(level, total, capital, realized), html=True)
+                except Exception:  # a reporting problem must never stop trading
+                    log.exception("loss watch failed - retrying in a minute")
+                await asyncio.sleep(60)
+
         record_equity()  # baseline at every start, so reviews have a starting value
 
         try:
@@ -422,6 +441,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                     tasks.create_task(bridge.run_sender())
                     tasks.create_task(bridge.run_commands(handle_command, COMMANDS))
                     tasks.create_task(daily_summary())
+                    tasks.create_task(loss_watch())
         finally:
             persist()
             log_status(bots, sleeves)
@@ -456,6 +476,13 @@ async def seed_twin(twin: GridBot, live: GridBot, exchange: PaperExchange) -> No
     if twin.state is GridState.RUNNING and twin.engine:
         for slot in sorted(set(live.orders.values()) | set(live.pending)):
             await twin._place(twin.engine.slots[slot].next_order())
+
+
+def loss_alert_levels(loss_pct: Decimal, levels: list[Decimal], sent: set[Decimal]) -> tuple[list[Decimal], set[Decimal]]:
+    """Levels the loss has newly reached (each is announced once) and the updated set of
+    announced levels; a level re-arms once the loss is back under half of it."""
+    new = [level for level in levels if loss_pct >= level and level not in sent]
+    return new, {level for level in sent if loss_pct >= level / 2} | set(new)
 
 
 def unmanaged_pairs(store: StateStore, config: BotConfig) -> list[str]:

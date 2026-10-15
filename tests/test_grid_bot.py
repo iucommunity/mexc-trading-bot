@@ -318,3 +318,31 @@ async def test_realized_plus_unrealized_equals_total_pnl():
     broker.move("80")  # crash through the stop-loss: everything is sold
     await bot.step()
     assert bot.unrealized(broker.price) == 0 and bot.pnl(broker.price) < realized  # the loss is now realized
+
+
+async def test_crash_exit_leaves_during_the_day_and_waits_for_a_daily_close():
+    # UPTREND: 50-day average 93.8, so the crash exit at 3% sits at 91.0 (stop-loss is lower, 89.7)
+    trend = {"enabled": True, "sma_days": 50, "on_downtrend": "exit", "crash_exit_pct": 3}
+    bot, broker, exchange = await started_bot(UPTREND, trend=trend)
+    broker.move("92")  # a fall, but not 3% under the average: keep trading (buys fill)
+    await bot.step()
+    assert bot.state is GridState.RUNNING and bot.base > 0
+    broker.move("90.5")  # 3.5% under the average, same day: no waiting for the daily close
+    await bot.step()
+    assert bot.state is GridState.WAITING and bot.trend_exits == 1 and bot.stop_losses == 0
+    assert exchange.orders == {} and bot.base < make_market().step_size
+    assert any(kind == "crash_exit" for _, kind, _ in bot.events)
+    broker.move("100.5")  # bounces the same day: still waits for the daily close
+    await bot.step()
+    assert bot.state is GridState.WAITING
+    broker.move("100.5", minutes=DAY_MIN)  # the daily close is back above the average
+    await bot.step()
+    assert bot.state is GridState.RUNNING
+    assert_books_match(bot, exchange)
+
+
+async def test_crash_exit_off_by_default_keeps_trading_until_the_daily_close():
+    bot, broker, exchange = await started_bot(UPTREND, trend={"enabled": True, "sma_days": 50, "on_downtrend": "exit"})
+    broker.move("90.5")
+    await bot.step()
+    assert bot.state is GridState.RUNNING

@@ -52,6 +52,9 @@ class TrendSettings(BaseModel):
     #   pause_buys - cancel resting buys, keep sells; rebuild when the trend recovers
     #   exit       - cancel everything and sell to USDT; restart when the trend recovers
     on_downtrend: Literal["ignore", "pause_buys", "exit"] = "pause_buys"
+    # Crash guard: act at once (instead of at the next daily close) when the live price falls
+    # this % below the average; then wait for a daily close back above it. None = off.
+    crash_exit_pct: Decimal | None = Field(default=None, gt=0, lt=50)
 
 
 class GridSettings(BaseModel):
@@ -88,6 +91,8 @@ class TelegramSettings(BaseModel):
 
     enabled: bool = True  # needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env
     daily_summary_utc_hour: int = Field(default=7, ge=0, le=23)
+    # Warn once when the bot's value falls this % below the money put in (alerts only, no trading).
+    loss_alert_pcts: list[Decimal] = Field(default_factory=lambda: [Decimal(10), Decimal(20)])
 
 
 class CapitalPlan(BaseModel):

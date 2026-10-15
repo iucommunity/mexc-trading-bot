@@ -105,11 +105,13 @@ Run them as `.\.venv\Scripts\python -m mexcbot <command>`.
 | `grid.stop_loss_pct` | 5 | Sell everything if price falls this far below the range |
 | `grid.restart_after_stop_hours` | 24 | Restart after a stop-loss (only once the trend allows) |
 | `grid.trend.*` | on, 50-day, exit | Grid only above the N-day average; sell to USDT below it |
+| `grid.trend.crash_exit_pct` | off (live: 3) | Crash guard: sell at once when price is this % under the average, instead of at the daily close |
 | `short.enabled` / `size` / `leverage` | off / 0.5 / 1 | Short while a grid waits; notional as a share of the coin's equity |
 | `short.stop_pct` | none | Close a short at once if price rises this % above entry |
 | `capital_plan.target_split` | none | Target split of the bot's value; the weekly review proposes steps toward it |
 | `capital_plan.step_days` / `buffer_usdt` | 7 / 0 | Minimum days per capital step; USDT always kept outside the bot |
 | `telegram.daily_summary_utc_hour` | 7 | When the daily summary is sent |
+| `telegram.loss_alert_pcts` | 10, 20 | Warn once when the bot's value is this % below the money put in (no trading) |
 
 The live setup runs ENA alone (weight 100) with the coins it took over, a safer short
 (`size: 0.25`, `stop_pct: 15`), and weekly capital steps that keep a 1,000 USDT buffer outside
@@ -142,8 +144,9 @@ rebuilt around the current price. Lowering capital is not automatic.
 | `/resume` | rebuild the grids after `/pause` or `/stop` |
 | `/stop` | kill switch: cancel everything, sell the bot's coins to USDT, close shorts; no automatic restart |
 
-Alerts are sent for important events (grid starts, stop-losses, trend exits, shorts opened and
-closed with their result, orders cancelled outside the bot, restarts).
+Alerts are sent for important events (grid starts, stop-losses, trend and crash exits, shorts
+opened and closed with their result, orders cancelled outside the bot, restarts), and a loss
+alert when the bot's value falls 10% and 20% below the money put in.
 
 **Daily summary** (07:00 UTC): the `/status` layout plus the day's result (with how much was
 locked in), round trips since yesterday, and a **books check** comparing the bot's orders, coins
@@ -190,6 +193,7 @@ Research log (each script in `research/` is reproducible):
 | r8 short side | Half-size short raises return and steadiness (table above) |
 | r9 ENA safety | For ENA, a 0.25× short with a +15% stop cut the worst single short from −14% to −4% |
 | r10 coin screen | Ranking altcoins on one period did not predict the next (rank correlation −0.16) |
+| r11 ENA guards | Hard loss floors and trailing stops sold near bottoms (harmful); a 3% intraday crash exit cut the worst drop 32% → 26% and a fast crash's cost from ~23% to ~5%, with no loss of return |
 
 Pre-registered exam plans and results: `research/FINAL_EXAM_*.md`, `research/EXAM2_*.md`.
 
