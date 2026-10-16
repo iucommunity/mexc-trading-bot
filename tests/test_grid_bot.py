@@ -255,18 +255,37 @@ async def test_trend_hysteresis_band():
     assert not await bot.trend_ok()
 
 
-async def test_add_capital_rebuilds_running_grid_with_bigger_orders():
-    bot, broker, exchange = await started_bot()
-    old_per_level = bot.engine.quote_per_slot
-    pnl_before = bot.pnl(broker.price)
+async def test_add_capital_grows_every_level_and_sells_nothing():
+    bot, broker, exchange = await holding_at_a_loss()
+    old_per_level, coins, levels = bot.engine.quote_per_slot, bot.base, list(bot.engine.levels)
+    sells = {o.price: o.amount for o in exchange.orders.values() if o.side is Side.SELL}
+    buys = {o.price: o.amount for o in exchange.orders.values() if o.side is Side.BUY}
+    pnl_before, realized_before = bot.pnl(broker.price), realized(bot)
     exchange.free["USDT"] += D(1200)  # the user's new money arrives in the account
     await bot.add_capital(D(1200))
-    assert bot.initial_budget == BUDGET + 1200
-    assert bot.engine.quote_per_slot > old_per_level * D("2.4")  # 2.5x capital, minus rebuild costs
-    assert bot.rebuilds == 1
-    assert len(exchange.orders) == len(bot.engine.slots)
-    assert abs(bot.pnl(broker.price) - pnl_before) < D("2")  # new money is not profit (only rebuild costs)
+    assert bot.initial_budget == BUDGET + 1200 and bot.rebuilds == 0
+    assert bot.base == coins and bot.engine.levels == levels  # no coins sold, same range
+    assert bot.engine.quote_per_slot == old_per_level + D(1200) / len(bot.engine.slots)
+    assert {o.price: o.amount for o in exchange.orders.values() if o.side is Side.SELL} == sells
+    new_buys = {o.price: o.amount for o in exchange.orders.values() if o.side is Side.BUY}
+    assert new_buys.keys() == buys.keys() and all(new_buys[p] > buys[p] * 2 for p in buys)
+    assert bot.pnl(broker.price) == pnl_before and realized(bot) == realized_before  # no trade at all
     assert_books_match(bot, exchange)  # the new 1200 is now part of the bot's own USDT
+
+
+async def test_after_adding_capital_a_level_buys_back_more_than_it_sold():
+    bot, broker, exchange = await holding_at_a_loss()
+    exchange.free["USDT"] += D(1200)
+    await bot.add_capital(D(1200))
+    held = [s for s in bot.engine.slots if s.holding_base]
+    slot = min(held, key=lambda s: s.sell_price)  # the lowest coins the grid holds
+    old_amount = slot.sell_amount
+    broker.move(str(slot.sell_price * D("1.001")))  # sold at its level (price trades through it)...
+    await bot.step()
+    broker.move(str(slot.buy_price * D("0.999")))  # ...and bought back one level lower
+    await bot.step()
+    assert slot.holding_base and slot.sell_amount > old_amount * 2  # now with the bigger size
+    assert_books_match(bot, exchange)
 
 
 async def test_add_capital_while_waiting_only_raises_budget():
@@ -363,11 +382,10 @@ async def holding_at_a_loss():
     return bot, broker, exchange
 
 
-async def test_adding_capital_does_not_turn_an_open_loss_into_a_realized_one():
+async def test_recentring_does_not_turn_an_open_loss_into_a_realized_one():
     bot, broker, exchange = await holding_at_a_loss()
     before_realized, before_open, coins = realized(bot), bot.unrealized(broker.price), bot.base
-    exchange.free["USDT"] += D(300)
-    await bot.add_capital(D(300))  # rebuilds the grid around today's price
+    await bot._rebuild()  # a re-centre: the grid is rebuilt around today's price
     assert bot.rebuilds == 1 and bot.base < coins  # the new grid needed fewer coins: some were sold
     kept = bot.base / coins
     assert abs(bot.unrealized(broker.price) - before_open * kept) < D("0.01")  # the kept coins' loss stays open
@@ -394,8 +412,7 @@ async def test_pause_and_resume_keep_an_open_loss_open():
 
 async def test_selling_coins_kept_through_a_rebuild_realizes_their_real_result():
     bot, broker, exchange = await holding_at_a_loss()
-    exchange.free["USDT"] += D(300)
-    await bot.add_capital(D(300))
+    await bot._rebuild()  # a re-centre around today's price
     carried = sum(bot._carry.values())
     assert carried > 2  # the kept coins cost more than the new grid booked them at
     while bot._carry:  # the price climbs back through the kept coins' sell levels
@@ -407,8 +424,7 @@ async def test_selling_coins_kept_through_a_rebuild_realizes_their_real_result()
 
 async def test_exits_realize_everything_and_snapshots_keep_carried_costs():
     bot, broker, exchange = await holding_at_a_loss()
-    exchange.free["USDT"] += D(300)
-    await bot.add_capital(D(300))
+    await bot._rebuild()  # a re-centre around today's price
     copy = GridBot(SYMBOL, bot.market, bot.settings, BUDGET, broker)
     copy.restore(bot.to_dict())
     assert copy._carry == bot._carry and copy.unrealized(broker.price) == bot.unrealized(broker.price)

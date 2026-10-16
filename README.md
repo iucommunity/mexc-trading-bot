@@ -40,7 +40,8 @@ loses: sharp crashes before the 50-day filter reacts, and choppy markets around 
 - **Realized P/L** is locked in as USDT: round trips, closed shorts, stop-loss and trend-exit
   results, fees. **Unrealized P/L** is still riding on prices: coins the grids hold (value minus
   cost) and open shorts. Realized = total − unrealized, so the two always add up. Deposits and
-  handed-over coins are never counted as profit.
+  handed-over coins are never counted as profit. Coins kept when a grid is re-centred or paused
+  keep their real cost, so their result only becomes realized when they are actually sold.
 - Profits stay in the grid that earned them and compound: whenever a grid rebuilds it sizes its
   orders on its whole value. Weekly capital steps add only new money from outside the bot.
 
@@ -119,8 +120,10 @@ the bot. To drop a pair: stop the bot, run `mexcbot retire PAIR --confirm-live`,
 pair from `config.yaml` (moving its USDT to another pair by raising `capital_usdt`), and start
 the bot. A pair removed without retiring is reported at start-up.
 
-**Changing capital:** raise `capital_usdt` and restart the task. Running grids are topped up and
-rebuilt around the current price. Lowering capital is not automatic.
+**Changing capital:** raise `capital_usdt` and restart the task. A running grid keeps its range
+and its coins (nothing is sold): every level grows by the same USDT, so resting buys are
+re-placed bigger and levels holding coins buy back more after their next sale. Lowering capital
+is not automatic.
 
 ## Running and monitoring
 

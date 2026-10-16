@@ -283,17 +283,41 @@ class GridBot:
         return f"{self.symbol}: took over {coins} {self.market.base}"
 
     async def add_capital(self, amount: Decimal) -> str:
-        """Give this grid more USDT. A running grid is rebuilt around the current price so
-        the new money is used straight away; otherwise it is used at the next start."""
+        """Give this grid more USDT. A running grid keeps its range and its coins - nothing is
+        sold - and every level grows by the same USDT: resting buys are re-placed bigger, and
+        levels holding coins buy back more after their next sale. Otherwise the money is used
+        at the next start."""
         if amount <= 0:
             raise ValueError("amount must be positive")
         self.initial_budget += amount
         self.quote += amount
+        grown = ""
+        if self.state is GridState.RUNNING and self.engine:
+            per_level = await self._grow_levels(amount)
+            grown = f": every level +{per_level:.2f} {self.market.quote}, no coins sold"
         self._event("capital_added", f"capital increased by {amount:.2f} {self.market.quote} "
-                                     f"to {self.initial_budget:.2f}")
-        if self.state is GridState.RUNNING:
-            await self._rebuild()
+                                     f"to {self.initial_budget:.2f}{grown}")
         return f"{self.symbol}: budget now {self.initial_budget:.2f} {self.market.quote}"
+
+    async def _grow_levels(self, amount: Decimal) -> Decimal:
+        per_level = amount / len(self.engine.slots)
+        for order_id, index in list(self.orders.items()):
+            if self.engine.slots[index].holding_base:
+                continue  # sell orders keep their coins and price
+            fill = await self.broker.cancel(self.symbol, order_id)
+            self.orders.pop(order_id, None)
+            if fill:  # filled before the cancel landed: it now holds coins, so place its sell
+                self.orders[order_id] = index
+                await self._on_fill(fill)
+        self.engine.quote_per_slot += per_level
+        for slot in self.engine.slots:
+            slot.buy_amount = self.market.floor_amount(slot.buy_amount + per_level / slot.buy_price)
+        placed = set(self.orders.values())
+        for slot in self.engine.slots:
+            if not slot.holding_base and slot.index not in placed:
+                self.pending.pop(slot.index, None)
+                await self._place(slot.next_order())
+        return per_level
 
     def resume(self) -> str:
         """Allow trading again; the grid is rebuilt on the next cycle (if the trend allows)."""
