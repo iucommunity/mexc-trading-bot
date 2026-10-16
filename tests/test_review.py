@@ -256,3 +256,15 @@ def test_plan_with_a_single_pair_just_grows_it(store):
                              "retired_round_trips": 0, "engine": None, "orders": {}}})
     text = plan_step(config, store, D(1000), available=D(2386))
     assert text.startswith("Next step +") and "for ENA" in text and "Phase" not in text and "2386" in text
+
+
+async def test_check_books_allows_for_partly_filled_orders():
+    # The bot holds 0.5 BTC and 100 USDT. One of its sells (0.5 @ 100) is 0.2 filled on MEXC,
+    # one of its buys (0.3 @ 90) is 0.1 filled: MEXC already moved those coins and USDT.
+    sell = {"id": "1", "clientOrderId": f"{CLIENT_ID_PREFIX}a", "side": "sell", "price": 100, "filled": 0.2}
+    buy = {"id": "2", "clientOrderId": f"{CLIENT_ID_PREFIX}b", "side": "buy", "price": 90, "filled": 0.1}
+    coins = 0.5 - 0.2 + 0.1 * 0.999  # the buy's fee was charged in BTC
+    usdt = 100 + 0.2 * 100 * 0.9995 - 0.1 * 90
+    assert await check_books(FakeExchange([sell, buy], {"BTC": coins, "USDT": usdt}), [fake_bot({"1": 0, "2": 1})]) == []
+    short = await check_books(FakeExchange([sell, buy], {"BTC": coins - 0.05, "USDT": usdt}), [fake_bot({"1": 0, "2": 1})])
+    assert len(short) == 1 and "MEXC holds" in short[0]  # a real shortfall is still reported
