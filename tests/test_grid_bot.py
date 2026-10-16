@@ -346,3 +346,71 @@ async def test_crash_exit_off_by_default_keeps_trading_until_the_daily_close():
     broker.move("90.5")
     await bot.step()
     assert bot.state is GridState.RUNNING
+
+
+def realized(bot):
+    """Realized result as the bot reports it: total result minus the open (paper) part."""
+    return bot.pnl(bot.broker.price) - bot.unrealized(bot.broker.price)
+
+
+async def holding_at_a_loss():
+    """A running grid whose buys filled on the way down: it holds coins bought above the price."""
+    bot, broker, exchange = await started_bot()
+    for p in ("99.4", "98.3", "97.2"):
+        broker.move(p)
+        await bot.step()
+    assert bot.unrealized(broker.price) < -2
+    return bot, broker, exchange
+
+
+async def test_adding_capital_does_not_turn_an_open_loss_into_a_realized_one():
+    bot, broker, exchange = await holding_at_a_loss()
+    before_realized, before_open, coins = realized(bot), bot.unrealized(broker.price), bot.base
+    exchange.free["USDT"] += D(300)
+    await bot.add_capital(D(300))  # rebuilds the grid around today's price
+    assert bot.rebuilds == 1 and bot.base < coins  # the new grid needed fewer coins: some were sold
+    kept = bot.base / coins
+    assert abs(bot.unrealized(broker.price) - before_open * kept) < D("0.01")  # the kept coins' loss stays open
+    sold_share = before_open * (1 - kept)  # only the sold coins' share of the loss is realized
+    trading_costs = (coins - bot.base) * broker.price * D("0.002")  # fee + slippage on the coins sold
+    assert abs(realized(bot) - (before_realized + sold_share)) < trading_costs
+    assert_books_match(bot, exchange)
+
+
+async def test_pause_and_resume_keep_an_open_loss_open():
+    bot, broker, exchange = await holding_at_a_loss()
+    before_realized, before_open = realized(bot), bot.unrealized(broker.price)
+    await bot.pause()
+    assert bot.engine is None
+    assert abs(bot.unrealized(broker.price) - before_open) < D("0.001")  # only dust differs
+    coins = bot.base
+    bot.resume()
+    await bot.start()
+    kept = bot.base / coins  # the restarted grid may need fewer coins and sell the rest
+    assert abs(bot.unrealized(broker.price) - before_open * kept) < D("0.01")
+    trading_costs = (coins - bot.base) * broker.price * D("0.002")  # fee + slippage on the coins sold
+    assert abs(realized(bot) - (before_realized + before_open * (1 - kept))) < trading_costs
+
+
+async def test_selling_coins_kept_through_a_rebuild_realizes_their_real_result():
+    bot, broker, exchange = await holding_at_a_loss()
+    exchange.free["USDT"] += D(300)
+    await bot.add_capital(D(300))
+    carried = sum(bot._carry.values())
+    assert carried > 2  # the kept coins cost more than the new grid booked them at
+    while bot._carry:  # the price climbs back through the kept coins' sell levels
+        broker.move(str(broker.price * D("1.004")))
+        await bot.step()
+    assert bot.unrealized(broker.price) >= -D("0.5")  # nothing of the old loss is left open...
+    assert realized(bot) == bot.pnl(broker.price) - bot.unrealized(broker.price)  # ...it was realized on sale
+
+
+async def test_exits_realize_everything_and_snapshots_keep_carried_costs():
+    bot, broker, exchange = await holding_at_a_loss()
+    exchange.free["USDT"] += D(300)
+    await bot.add_capital(D(300))
+    copy = GridBot(SYMBOL, bot.market, bot.settings, BUDGET, broker)
+    copy.restore(bot.to_dict())
+    assert copy._carry == bot._carry and copy.unrealized(broker.price) == bot.unrealized(broker.price)
+    await bot.halt()
+    assert abs(bot.unrealized(broker.price)) < D("0.01")  # all sold: the whole result is realized

@@ -57,6 +57,10 @@ class GridBot:
         self.base = Decimal(0)  # this grid's coins
         self._retired_profit = Decimal(0)  # round-trip profit of engines replaced by rebuilds
         self._retired_round_trips = 0
+        # Coins kept when a grid is replaced keep what they really cost, so their open result
+        # stays unrealized until they are sold (a new grid books them at today's price).
+        self._coin_cost: Decimal | None = None  # cost of coins held while no grid runs (None: unknown)
+        self._carry: dict[int, Decimal] = {}  # per holding slot: real cost above the grid's own cost
         self.stop_losses = 0
         self.trend_exits = 0
         self.rebuilds = 0
@@ -95,8 +99,10 @@ class GridBot:
         engine = GridEngine.plan(
             self.market, price, lower, upper, self.settings.spacing_pct, budget=self.equity(price)
         )
+        coins, cost = self.base, self._coin_cost
         await self._rebalance_inventory(engine, price)
         self.engine = engine
+        self._carry_cost_over(coins, cost)
         self.state = GridState.RUNNING
         self.stopped_at_ms = None
         self.buys_paused = False
@@ -153,6 +159,8 @@ class GridBot:
             self.log.warning("fill for unknown order %s ignored", fill.order_id)
             return
         self._apply_fill(fill)
+        if fill.side is Side.SELL:
+            self._carry.pop(slot, None)  # coins kept from an earlier grid are sold: their result is realized
         profit_before = self.engine.realized_profit
         next_intent = self.engine.on_fill(slot, fill)
         if fill.side is Side.SELL:
@@ -224,7 +232,7 @@ class GridBot:
 
     async def _rebuild(self) -> None:
         await self._cancel_all()
-        self._retire_engine()
+        self._retire_engine(keep_coins=True)
         self.rebuilds += 1
         self.state = GridState.NEW  # if start() fails, the runner retries it
         await self.start()
@@ -243,7 +251,7 @@ class GridBot:
             return f"{self.symbol}: already paused"
         await self._cancel_all()
         if self.engine:
-            self._retire_engine()
+            self._retire_engine(keep_coins=True)
         self.buys_paused = False
         self.state = GridState.PAUSED
         self._event("paused", f"paused by command: orders cancelled, holding {self.base} {self.market.base}")
@@ -310,6 +318,8 @@ class GridBot:
             "base": str(self.base),
             "retired_profit": str(self._retired_profit),
             "retired_round_trips": self._retired_round_trips,
+            "coin_cost": str(self._coin_cost) if self._coin_cost is not None else None,
+            "carry": {str(k): str(v) for k, v in self._carry.items()},
             "stop_losses": self.stop_losses,
             "trend_exits": self.trend_exits,
             "rebuilds": self.rebuilds,
@@ -335,6 +345,8 @@ class GridBot:
         self.base = Decimal(data["base"])
         self._retired_profit = Decimal(data["retired_profit"])
         self._retired_round_trips = data["retired_round_trips"]
+        self._coin_cost = Decimal(data["coin_cost"]) if data.get("coin_cost") is not None else None
+        self._carry = {int(k): Decimal(v) for k, v in data.get("carry", {}).items()}
         self.stop_losses = data["stop_losses"]
         self.trend_exits = data["trend_exits"]
         self.rebuilds = data["rebuilds"]
@@ -407,8 +419,30 @@ class GridBot:
     def unrealized(self, price: Decimal) -> Decimal:
         """Paper result of the coins the grid holds now: their value minus what they cost."""
         if not self.engine:
-            return Decimal(0)
-        return sum((s.sell_amount * price - s.cost for s in self.engine.slots if s.holding_base), Decimal(0))
+            return self.base * price - self._coin_cost if self._coin_cost is not None else Decimal(0)
+        held = sum((s.sell_amount * price - s.cost for s in self.engine.slots if s.holding_base), Decimal(0))
+        return held - sum(self._carry.values(), Decimal(0))
+
+    def _slot_coins(self) -> tuple[Decimal, Decimal]:
+        """(coins in the grid's holding slots, what they really cost)."""
+        holding = [s for s in self.engine.slots if s.holding_base]
+        return (sum((s.sell_amount for s in holding), Decimal(0)),
+                sum((s.cost for s in holding), Decimal(0)) + sum(self._carry.values(), Decimal(0)))
+
+    def _carry_cost_over(self, coins: Decimal, cost: Decimal | None) -> None:
+        """A new grid books the coins it starts with at today's price. Coins kept from before
+        (`coins` that cost `cost`) keep their real cost: the difference is spread over the
+        holding slots and stays unrealized until those slots sell."""
+        self._coin_cost = None
+        self._carry = {}
+        if cost is None or coins <= 0:
+            return  # first start or handed-over coins: today's price is their cost
+        held, booked = self._slot_coins()
+        kept = min(coins, self.base, held)
+        if kept <= 0:
+            return
+        extra = cost * kept / coins - booked * kept / held
+        self._carry = {s.index: extra * s.sell_amount / held for s in self.engine.slots if s.holding_base}
 
     def summary(self) -> str:
         price = self.last_price or Decimal(0)
@@ -446,6 +480,8 @@ class GridBot:
             return
         fill = await self.broker.market(self.symbol, Side.SELL, amount)
         self._apply_fill(fill)
+        if not self.engine:
+            self._coin_cost = None  # the coins held outside a grid are sold: their result is realized
         self.log.info("sold %s %s @ %s", amount, self.market.base, fill.price)
 
     async def _place(self, intent: OrderIntent) -> None:
@@ -469,7 +505,11 @@ class GridBot:
         self.orders.clear()
         self.pending.clear()
 
-    def _retire_engine(self) -> None:
+    def _retire_engine(self, keep_coins: bool = False) -> None:
+        held, cost = self._slot_coins()
+        # Coins kept for the next grid keep their real cost; sold ones have their result realized.
+        self._coin_cost = cost * min(self.base, held) / held if keep_coins and held > 0 else None
+        self._carry = {}
         self._retired_profit += self.engine.realized_profit
         self._retired_round_trips += self.engine.round_trips
         self.engine = None
