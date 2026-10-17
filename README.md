@@ -197,6 +197,7 @@ Research log (each script in `research/` is reproducible):
 | r9 ENA safety | For ENA, a 0.25× short with a +15% stop cut the worst single short from −14% to −4% |
 | r10 coin screen | Ranking altcoins on one period did not predict the next (rank correlation −0.16) |
 | r11 ENA guards | Hard loss floors and trailing stops sold near bottoms (harmful); a 3% intraday crash exit cut the worst drop 32% → 26% and a fast crash's cost from ~23% to ~5%, with no loss of return |
+| r12 short profit lock | Locking in the short's profit on a 5–20% rebound (fully, in half, or with re-entry) cut returns from +108% to +79–100%/yr with no real drawdown gain: ENA's bounces inside declines shake it out |
 
 Pre-registered exam plans and results: `research/FINAL_EXAM_*.md`, `research/EXAM2_*.md`.
 
