@@ -223,11 +223,11 @@ def step_info(store: StateStore, now_ms: int, change: Change | None, config: Bot
 
 def capital_step(store: StateStore, now_ms: int, change: Change | None, config: BotConfig | None = None,
                  available: Decimal | None = None) -> str:
-    """Plain-text capital step for the weighted pairs (BTC/ETH), with its safety criteria."""
+    """Plain-text capital step for the weighted pairs (the ones that grow), with its safety criteria."""
     info = step_info(store, now_ms, change, config, available)
     if info is None:
         return "Capital: no history yet."
-    head = f"BTC/ETH capital: {info.current:.0f} USDT."
+    head = f"Growing capital: {info.current:.0f} USDT."
     step = f"{info.ladder_target:.0f} USDT" if info.ladder_target else "your full USDT balance (final step)"
     if info.plan:
         head += f"\n{plan_step(config, store, info.current, available)}"
