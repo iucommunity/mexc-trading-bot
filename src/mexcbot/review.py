@@ -222,13 +222,21 @@ def step_info(store: StateStore, now_ms: int, change: Change | None, config: Bot
 
 
 AUTO_KEY = "auto_capital"  # kv: capital the bot added by itself, on top of config.capital_usdt
+SWITCH_KEY = "auto_invest"  # kv: the Telegram on/off switch for automatic steps (beats config.yaml)
 EXIT_KINDS = ("trend_exit", "crash_exit", "stop_loss", "paused", "halted", "waiting")
 
 
 def with_auto_capital(config: BotConfig, store: StateStore) -> BotConfig:
-    """The config with the capital the bot's automatic steps have added since config.yaml was set."""
+    """The config plus what the bot holds in its state: capital its automatic steps have added
+    since config.yaml was set, and the Telegram switch for those steps."""
+    update = {}
     added = Decimal((store.load_value(AUTO_KEY) or {}).get("added", "0"))
-    return config.model_copy(update={"capital_usdt": config.capital_usdt + added}) if added else config
+    if added:
+        update["capital_usdt"] = config.capital_usdt + added
+    switch = store.load_value(SWITCH_KEY)
+    if switch is not None and switch.get("enabled") != config.capital_plan.auto:
+        update["capital_plan"] = config.capital_plan.model_copy(update={"auto": bool(switch.get("enabled"))})
+    return config.model_copy(update=update) if update else config
 
 
 def running_since(store: StateStore, symbol: str, now: int) -> int | None:

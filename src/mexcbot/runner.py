@@ -29,8 +29,8 @@ from mexcbot.grid.short import ShortSleeve, SleeveState
 from mexcbot.notify.format import event_html, loss_alert_html, pct, signed, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
-from mexcbot.review import (AUTO_KEY, PeriodResult, auto_step, capital_at, daily_html, daily_results, period_results,
-                            running_since, window_result, with_auto_capital)
+from mexcbot.review import (AUTO_KEY, SWITCH_KEY, AutoStep, PeriodResult, auto_step, capital_at, daily_html,
+                            daily_results, period_results, running_since, window_result, with_auto_capital)
 from mexcbot.store import StateStore
 
 log = logging.getLogger("mexcbot.runner")
@@ -39,6 +39,9 @@ COMMANDS = [  # also registered as the Telegram command menu
     ("status", "equity, profit and each pair's state"),
     ("summary", "the daily summary now (with a books check)"),
     ("daily_profit", "profit of each of the last 7 days"),
+    ("autoinvest", "automatic weekly investment: on/off and the next step"),
+    ("autoinvest_on", "turn automatic weekly investment on"),
+    ("autoinvest_off", "turn automatic weekly investment off"),
     ("pause", "cancel all orders, keep the coins"),
     ("resume", "rebuild the grids (after /pause or /stop)"),
     ("stop", "KILL SWITCH: cancel all orders and sell the bot's coins to USDT"),
@@ -309,6 +312,8 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             if command == "/summary":
                 return await summary_text(scheduled=False), True
             hour = config.telegram.daily_summary_utc_hour
+            if command in ("/autoinvest", "/autoinvest_on", "/autoinvest_off"):
+                return await autoinvest_command(command), True
             if command in DAILY_PROFIT:
                 now_ms = int(time.time() * 1000)
                 current = current_values()
@@ -392,6 +397,45 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                                                  "realized": str(realized_now)}})
             return text
 
+        async def capital_decision() -> tuple[AutoStep, Decimal, int]:
+            """(the plan's step and why not yet, spot USDT outside the bot, now)."""
+            now = int(time.time() * 1000)
+            held = await client.fetch_balances()
+            outside = held.get("USDT", Decimal(0)) - sum((b.quote for b in bots), Decimal(0))
+            value, _ = current_values()
+            invested = sum((b.initial_budget for b in bots), Decimal(0)) + reserve
+            starts = [running_since(store, b.symbol, now) if b.state is GridState.RUNNING else None for b in bots]
+            return auto_step(config, store, now, value, invested, outside, None if None in starts else max(starts)), outside, now
+
+        async def autoinvest_command(command: str) -> str:
+            """/autoinvest shows the automatic steps; /autoinvest_on and /autoinvest_off switch them."""
+            nonlocal config
+            if command != "/autoinvest":
+                on = command == "/autoinvest_on"
+                store.save({}, {SWITCH_KEY: {"enabled": on, "ts": int(time.time() * 1000)}})
+                config = with_auto_capital(base_config, store)
+                log.warning("automatic investment switched %s by Telegram command", "on" if on else "off")
+            plan = config.capital_plan
+            auto = store.load_value(AUTO_KEY) or {"added": "0", "entries": []}
+            lines = [f"<b>🪜 Automatic investment: {'ON' if plan.auto else 'OFF'}</b>",
+                     f"Added by the bot so far: {Decimal(auto['added']):,.0f} USDT"]
+            if auto["entries"]:
+                ts, amount = auto["entries"][-1]
+                lines[-1] += f" (last: +{Decimal(amount):,.0f} on {datetime.fromtimestamp(ts / 1000, timezone.utc):%b %d})"
+            if not plan.auto:
+                lines.append("No capital steps until you send /autoinvest_on.")
+            elif not live:
+                lines.append("Automatic steps only run in live mode.")
+            else:
+                decision, outside, _ = await capital_decision()
+                if decision.go:
+                    lines.append(f"Next step +{decision.step:,.0f} USDT: due after the next daily summary.")
+                else:
+                    lines.append(f"Next step +{decision.step:,.0f} USDT when " + html_escape("; ".join(decision.reasons)) + ".")
+                lines.append(f"Outside the bot: {outside:,.0f} USDT (always keeps {plan.buffer_usdt:,.0f})")
+                lines.append("Send /autoinvest_off to stop it.")
+            return "\n".join(lines)
+
         async def capital_check() -> str | None:
             """The automatic capital step (capital_plan.auto): the plan's step, taken once every
             check passes. Returns a line for the daily summary."""
@@ -399,13 +443,7 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
             if not (live and config.capital_plan.auto):
                 return None
             try:
-                now = int(time.time() * 1000)
-                held = await client.fetch_balances()
-                outside = held.get("USDT", Decimal(0)) - sum((b.quote for b in bots), Decimal(0))
-                value, _ = current_values()
-                invested = sum((b.initial_budget for b in bots), Decimal(0)) + reserve
-                starts = [running_since(store, b.symbol, now) if b.state is GridState.RUNNING else None for b in bots]
-                decision = auto_step(config, store, now, value, invested, outside, None if None in starts else max(starts))
+                decision, outside, now = await capital_decision()
                 if not decision.go:
                     return (f"🪜 Capital: next step +{decision.step:,.0f} USDT when "
                             + html_escape("; ".join(decision.reasons)))

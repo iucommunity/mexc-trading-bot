@@ -153,6 +153,8 @@ what it is waiting for. Added capital is kept in the state (`auto_capital`) on t
 | `/status` | equity, profit (realized / unrealized), profit for today / this week / this month, and each pair's value, P/L, price, trades and open short |
 | `/summary` | the daily summary right now, with a fresh books check (does not replace the 07:00 one) |
 | `/daily_profit` | profit of each of the last 7 days (07:00→07:00 UTC, like the daily summary), with the part locked in and a total; `/daily-profit` and `/daily` work too |
+| `/autoinvest` | automatic weekly investment: on or off, what the bot has added, and the next step or what it waits for |
+| `/autoinvest_on` / `/autoinvest_off` | switch automatic weekly investment on or off (kept across restarts; overrides `capital_plan.auto`) |
 | `/pause` | cancel all orders and close shorts; keep the coins |
 | `/resume` | rebuild the grids after `/pause` or `/stop` |
 | `/stop` | kill switch: cancel everything, sell the bot's coins to USDT, close shorts; no automatic restart |

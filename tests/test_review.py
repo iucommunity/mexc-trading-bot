@@ -346,3 +346,22 @@ def test_auto_capital_raises_the_configured_capital(store):
     assert with_auto_capital(config, store) is config
     store.save({}, {AUTO_KEY: {"added": "700", "entries": [[NOW, "700"]]}})
     assert with_auto_capital(config, store).capital_usdt == 1700 and config.capital_usdt == 1000
+
+
+def test_telegram_switch_turns_automatic_steps_off_and_on(store):
+    from mexcbot.review import SWITCH_KEY, with_auto_capital
+    config = auto_config()  # auto: true in config.yaml
+    store.save({}, {SWITCH_KEY: {"enabled": False, "ts": NOW}})
+    assert with_auto_capital(config, store).capital_plan.auto is False
+    store.save({}, {SWITCH_KEY: {"enabled": True, "ts": NOW}})
+    off_in_file = auto_config(auto=False)
+    assert with_auto_capital(off_in_file, store).capital_plan.auto is True  # the switch wins
+    assert with_auto_capital(off_in_file, store).capital_plan.max_share_pct == 67  # the limits stay
+
+
+def test_autoinvest_commands_are_in_the_menu_and_help():
+    from mexcbot.runner import COMMANDS, HELP
+    names = [name for name, _ in COMMANDS]
+    assert {"autoinvest", "autoinvest_on", "autoinvest_off"} <= set(names)
+    assert all(n.replace("_", "").isalnum() and n.islower() for n in names)  # valid Telegram command names
+    assert "/autoinvest_off" in HELP
