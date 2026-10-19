@@ -63,6 +63,12 @@ telegram:
 # first growing only weighted pairs until fixed-budget pairs are at their share, then all pairs.
 # capital_plan:
 #   target_split: {ENA/USDT: 40, BTC/USDT: 30, ETH/USDT: 30}
+#   step_days: 7            # at most one capital step a week
+#   buffer_usdt: 1000       # USDT always kept outside the bot
+#   auto: false             # true: the bot takes each step itself once every check passes
+#   max_share_pct: 67       # (auto) the bot stays within this share of your trading money
+#   min_running_days: 3     # (auto) the grid must have traded this long first
+#   max_loss_pct: 10        # (auto) no step while the bot is this % below the money put in
 
 # How often to check prices and order status
 poll_interval_sec: 5

@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from html import escape
 from pathlib import Path
 
@@ -221,6 +221,66 @@ def step_info(store: StateStore, now_ms: int, change: Change | None, config: Bot
     return info
 
 
+AUTO_KEY = "auto_capital"  # kv: capital the bot added by itself, on top of config.capital_usdt
+EXIT_KINDS = ("trend_exit", "crash_exit", "stop_loss", "paused", "halted", "waiting")
+
+
+def with_auto_capital(config: BotConfig, store: StateStore) -> BotConfig:
+    """The config with the capital the bot's automatic steps have added since config.yaml was set."""
+    added = Decimal((store.load_value(AUTO_KEY) or {}).get("added", "0"))
+    return config.model_copy(update={"capital_usdt": config.capital_usdt + added}) if added else config
+
+
+def running_since(store: StateStore, symbol: str, now: int) -> int | None:
+    """When the grid last started trading after an exit, stop, pause or wait (None: not trading)."""
+    since = None
+    for ts, sym, kind, _ in store.events_between(0, now):
+        if sym != symbol:
+            continue
+        if kind in EXIT_KINDS:
+            since = None
+        elif kind == "grid_started" and since is None:
+            since = ts
+    return since
+
+
+@dataclass
+class AutoStep:
+    step: Decimal  # the plan's step, after the cap (0 when there is no plan)
+    reasons: list[str]  # why not now; empty when the step should be taken
+
+    @property
+    def go(self) -> bool:
+        return not self.reasons and self.step > 0
+
+
+def auto_step(config: BotConfig, store: StateStore, now: int, value: Decimal, invested: Decimal,
+              outside_usdt: Decimal, trading_since: int | None) -> AutoStep:
+    """Decide the automatic capital step: the plan's step, taken only when the review's checks
+    pass (days at the level, books, twin), the grid has traded for a while, the bot is not
+    deep in loss, and the bot stays within its share of the trading money.
+    outside_usdt: spot USDT not held by the grids (the buffer included)."""
+    plan_cfg = config.capital_plan
+    available = outside_usdt - plan_cfg.buffer_usdt
+    info = step_info(store, now, change_between(store, now - 7 * DAY_MS, now), config, available)
+    if info is None or info.plan is None:
+        return AutoStep(Decimal(0), ["no capital plan"])
+    reasons = list(info.reasons)
+    if trading_since is None:
+        reasons.append("the grid is not trading (waiting for an uptrend)")
+    elif (days := Decimal(now - trading_since) / DAY_MS) < plan_cfg.min_running_days:
+        reasons.append(f"grid trading {days:.1f} of {plan_cfg.min_running_days:g} days")
+    if invested and (loss := (invested - value) / invested * 100) >= plan_cfg.max_loss_pct:
+        reasons.append(f"the bot is {loss:.1f}% below the money put in")
+    step = info.plan.step
+    if plan_cfg.max_share_pct:
+        room = (value + outside_usdt) * plan_cfg.max_share_pct / 100 - value
+        step = min(step, (max(room, Decimal(0)) / 50).to_integral_value(ROUND_DOWN) * 50)
+        if step < 100:
+            reasons.append(f"the bot is at its {plan_cfg.max_share_pct:g}% share of your trading money")
+    return AutoStep(step, reasons)
+
+
 def capital_step(store: StateStore, now_ms: int, change: Change | None, config: BotConfig | None = None,
                  available: Decimal | None = None) -> str:
     """Plain-text capital step for the weighted pairs (the ones that grow), with its safety criteria."""
@@ -234,6 +294,9 @@ def capital_step(store: StateStore, now_ms: int, change: Change | None, config: 
         step = "the step above"
     if info.reasons:
         return f"{head}\nNext step ({step}) when: " + "; ".join(info.reasons) + "."
+    if config and config.capital_plan.auto:
+        return (f"{head}\nCriteria for the next step ({step}) are MET. The bot takes it by itself after a "
+                f"daily summary once the grid has traded {config.capital_plan.min_running_days:g} days.")
     return f"{head}\nCriteria for the next step ({step}) are MET. Tell Claude if you want to take it."
 
 

@@ -111,6 +111,7 @@ Run them as `.\.venv\Scripts\python -m mexcbot <command>`.
 | `short.stop_pct` | none | Close a short at once if price rises this % above entry |
 | `capital_plan.target_split` | none | Target split of the bot's value; the weekly review proposes steps toward it |
 | `capital_plan.step_days` / `buffer_usdt` | 7 / 0 | Minimum days per capital step; USDT always kept outside the bot |
+| `capital_plan.auto` / `max_share_pct` / `min_running_days` / `max_loss_pct` | off / none / 3 / 10 | Automatic steps: after a daily summary the bot takes the plan's step itself once every check passes (days at the level, books, twin, grid trading N days, not N% in loss, within its share of your money) |
 | `telegram.daily_summary_utc_hour` | 7 | When the daily summary is sent |
 | `telegram.loss_alert_pcts` | 10, 20 | Warn once when the bot's value is this % below the money put in (no trading) |
 
@@ -124,6 +125,15 @@ the bot. A pair removed without retiring is reported at start-up.
 and its coins (nothing is sold): every level grows by the same USDT, so resting buys are
 re-placed bigger and levels holding coins buy back more after their next sale. Lowering capital
 is not automatic.
+
+**Automatic steps** (`capital_plan.auto: true`, live since 2026-10-19): after each daily summary
+the bot checks the plan and adds the step itself, from your free USDT, when all of these hold:
+7+ days since the last change, the books checks matched, live tracks its twin, the grid has
+traded for 3+ days (never while waiting), the bot is less than 10% below the money put in, the
+1,000 USDT buffer stays outside, and the bot stays within two-thirds of your trading money. The
+step is a quarter of the bot's value (capped by those limits); the summary says what it did or
+what it is waiting for. Added capital is kept in the state (`auto_capital`) on top of
+`capital_usdt`.
 
 ## Running and monitoring
 

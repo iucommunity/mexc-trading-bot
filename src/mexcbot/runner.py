@@ -29,7 +29,8 @@ from mexcbot.grid.short import ShortSleeve, SleeveState
 from mexcbot.notify.format import event_html, loss_alert_html, pct, signed, status_html
 from mexcbot.notify.telegram import TelegramBridge, TelegramClient
 from mexcbot.reconcile import check_books
-from mexcbot.review import PeriodResult, capital_at, daily_html, daily_results, period_results, window_result
+from mexcbot.review import (AUTO_KEY, PeriodResult, auto_step, capital_at, daily_html, daily_results, period_results,
+                            running_since, window_result, with_auto_capital)
 from mexcbot.store import StateStore
 
 log = logging.getLogger("mexcbot.runner")
@@ -123,6 +124,11 @@ def status_text(bots: list[GridBot], reserve: Decimal, mode: Mode, twins: list[G
 async def run_trading(config: BotConfig, secrets: Secrets) -> None:
     live = config.mode is Mode.LIVE
     store = StateStore(state_path(config))
+    base_config = config
+    config = with_auto_capital(config, store)  # plus the capital automatic steps have added
+    if config.capital_usdt != base_config.capital_usdt:
+        log.info("capital %s USDT (config %s + automatic steps %s)", config.capital_usdt,
+                 base_config.capital_usdt, config.capital_usdt - base_config.capital_usdt)
     bridge: TelegramBridge | None = None
     if config.telegram.enabled and secrets.has_telegram:
         bridge = TelegramBridge(TelegramClient(secrets.telegram_bot_token.get_secret_value()), secrets.telegram_chat_id)
@@ -237,16 +243,19 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
         reserve = config.capital_usdt - sum(config.budget_for(s) for s in config.symbols)
         lock = asyncio.Lock()
 
-        capital = sum((b.initial_budget for b in bots), Decimal(0)) + reserve
-        capital_history = store.load_value("capital_history") or {"entries": []}
-        if not capital_history["entries"] or Decimal(capital_history["entries"][-1][1]) != capital:
-            capital_history["entries"].append([int(time.time() * 1000), str(capital)])
-            store.save({}, {"capital_history": capital_history})
-        # The capital ladder only concerns the weighted pairs (fixed-budget pairs never grow).
-        growth = store.load_value("growth_capital_history") or {"entries": []}
-        if not growth["entries"] or Decimal(growth["entries"][-1][1]) != config.growth_capital:
-            growth["entries"].append([int(time.time() * 1000), str(config.growth_capital)])
-            store.save({}, {"growth_capital_history": growth})
+        def record_capital() -> None:
+            capital = sum((b.initial_budget for b in bots), Decimal(0)) + reserve
+            capital_history = store.load_value("capital_history") or {"entries": []}
+            if not capital_history["entries"] or Decimal(capital_history["entries"][-1][1]) != capital:
+                capital_history["entries"].append([int(time.time() * 1000), str(capital)])
+                store.save({}, {"capital_history": capital_history})
+            # The capital ladder only concerns the weighted pairs (fixed-budget pairs never grow).
+            growth = store.load_value("growth_capital_history") or {"entries": []}
+            if not growth["entries"] or Decimal(growth["entries"][-1][1]) != config.growth_capital:
+                growth["entries"].append([int(time.time() * 1000), str(config.growth_capital)])
+                store.save({}, {"growth_capital_history": growth})
+
+        record_capital()
 
         def persist() -> None:
             fills = [f for b in bots for f in b.journal]
@@ -375,11 +384,48 @@ async def run_trading(config: BotConfig, secrets: Secrets) -> None:
                 text += ("\n✅ Books match MEXC" if not problems
                          else "\n⚠️ <b>BOOKS MISMATCH - please check:</b>\n"
                          + "\n".join(html_escape(p) for p in problems))
+            if scheduled and (line := await capital_check()):
+                text += "\n" + line
             if scheduled:
                 store.save({}, {"last_summary": {"date": datetime.now(timezone.utc).date().isoformat(),
                                                  "round_trips": trips, "equity": str(total_now), "ts": now_ms,
                                                  "realized": str(realized_now)}})
             return text
+
+        async def capital_check() -> str | None:
+            """The automatic capital step (capital_plan.auto): the plan's step, taken once every
+            check passes. Returns a line for the daily summary."""
+            nonlocal config
+            if not (live and config.capital_plan.auto):
+                return None
+            try:
+                now = int(time.time() * 1000)
+                held = await client.fetch_balances()
+                outside = held.get("USDT", Decimal(0)) - sum((b.quote for b in bots), Decimal(0))
+                value, _ = current_values()
+                invested = sum((b.initial_budget for b in bots), Decimal(0)) + reserve
+                starts = [running_since(store, b.symbol, now) if b.state is GridState.RUNNING else None for b in bots]
+                decision = auto_step(config, store, now, value, invested, outside, None if None in starts else max(starts))
+                if not decision.go:
+                    return (f"🪜 Capital: next step +{decision.step:,.0f} USDT when "
+                            + html_escape("; ".join(decision.reasons)))
+                async with lock:  # never in the middle of a trading step
+                    shares = await grow_capital(bots, twins, twin_exchange, config, decision.step)
+                    auto = store.load_value(AUTO_KEY) or {"added": "0", "entries": []}
+                    auto["added"] = str(Decimal(auto["added"]) + decision.step)
+                    auto["entries"].append([now, str(decision.step)])
+                    store.save({}, {AUTO_KEY: auto})
+                    config = with_auto_capital(base_config, store)
+                    record_capital()
+                    persist()
+                log.warning("automatic capital step: +%s USDT %s", decision.step, shares)
+                pairs = ", ".join(f"{s} +{v:,.2f}" for s, v in shares.items())
+                return (f"🪜 <b>Capital step: +{decision.step:,.0f} USDT</b> ({html_escape(pairs)}), no coins sold\n"
+                        f"Kept outside the bot: {outside - decision.step:,.0f} USDT · next check in "
+                        f"{config.capital_plan.step_days} days at the earliest")
+            except Exception as e:  # a failed check must never stop trading or the summary
+                log.exception("capital check failed")
+                return f"🪜 Capital check failed: {html_escape(str(e))}"
 
         async def daily_summary() -> None:
             while True:
@@ -476,6 +522,23 @@ async def seed_twin(twin: GridBot, live: GridBot, exchange: PaperExchange) -> No
     if twin.state is GridState.RUNNING and twin.engine:
         for slot in sorted(set(live.orders.values()) | set(live.pending)):
             await twin._place(twin.engine.slots[slot].next_order())
+
+
+async def grow_capital(bots: list[GridBot], twins: list[GridBot], twin_exchange: PaperExchange | None,
+                       config: BotConfig, step: Decimal) -> dict[str, Decimal]:
+    """Split a capital step over the weighted pairs by weight (as a raised capital_usdt would)
+    and add it to each grid and its twin. Nothing is sold."""
+    weights = {s: p.weight for s, p in config.pairs.items() if p.weight}
+    total = sum(weights.values(), Decimal(0))
+    shares = {s: step * w / total for s, w in weights.items()}
+    for bot in bots:
+        if shares.get(bot.symbol):
+            await bot.add_capital(shares[bot.symbol])
+    for twin in twins:
+        if shares.get(twin.symbol) and twin_exchange is not None:
+            twin_exchange.free[twin.market.quote] += shares[twin.symbol]
+            await twin.add_capital(shares[twin.symbol])
+    return shares
 
 
 def loss_alert_levels(loss_pct: Decimal, levels: list[Decimal], sent: set[Decimal]) -> tuple[list[Decimal], set[Decimal]]:

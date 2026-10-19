@@ -152,7 +152,8 @@ async def cmd_review(config_path: str, send: bool, days: int, settings: bool) ->
     from mexcbot.notify.telegram import TelegramClient
     from mexcbot.notify.format import plain
     from mexcbot.notify.telegram import TelegramError
-    from mexcbot.review import available_for_plan, gather_review, now_ms, remember_review, review_html, review_text, settings_check
+    from mexcbot.review import (available_for_plan, gather_review, now_ms, remember_review, review_html, review_text,
+                                settings_check, with_auto_capital)
     from mexcbot.store import StateStore
 
     config = load_config(config_path)
@@ -169,6 +170,7 @@ async def cmd_review(config_path: str, send: bool, days: int, settings: bool) ->
             log.exception("settings check failed")
             lines = [f"settings check failed: {e}"]
     store = StateStore(path)
+    config = with_auto_capital(config, store)
     try:
         try:
             available = await available_for_plan(config, store)

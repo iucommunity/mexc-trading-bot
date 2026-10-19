@@ -105,6 +105,12 @@ class CapitalPlan(BaseModel):
     target_split: dict[str, Decimal] = Field(default_factory=dict)  # e.g. {ENA/USDT: 40, BTC/USDT: 30}
     step_days: int = Field(default=7, ge=1)  # minimum days at a capital level before the next step
     buffer_usdt: Decimal = Field(default=Decimal(0), ge=0)  # USDT always kept outside the bot
+    # Automatic steps: the bot takes the plan's step itself (checked after each daily summary)
+    # once every check passes - no approval needed. Off by default.
+    auto: bool = False
+    max_share_pct: Decimal | None = Field(default=None, gt=0, le=100)  # bot at most this % of trading money
+    min_running_days: Decimal = Field(default=Decimal(3), ge=0)  # grid trading at least this long first
+    max_loss_pct: Decimal = Field(default=Decimal(10), gt=0)  # no step while the bot is this % below the money in
 
 
 class PairConfig(BaseModel):

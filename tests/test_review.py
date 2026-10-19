@@ -268,3 +268,81 @@ async def test_check_books_allows_for_partly_filled_orders():
     assert await check_books(FakeExchange([sell, buy], {"BTC": coins, "USDT": usdt}), [fake_bot({"1": 0, "2": 1})]) == []
     short = await check_books(FakeExchange([sell, buy], {"BTC": coins - 0.05, "USDT": usdt}), [fake_bot({"1": 0, "2": 1})])
     assert len(short) == 1 and "MEXC holds" in short[0]  # a real shortfall is still reported
+
+
+def auto_config(**plan):
+    return BotConfig.model_validate({
+        "mode": "live", "capital_usdt": 1000, "pairs": {"ENA/USDT": {"weight": 100}},
+        "capital_plan": {"target_split": {"ENA/USDT": 100}, "buffer_usdt": 1000, "auto": True,
+                         "max_share_pct": 67, "min_running_days": 3, "max_loss_pct": 10, **plan}})
+
+
+def auto_store(store, days_at_level=8, checks_ok=True, value="2800"):
+    store.save({"ENA/USDT": {"quote": value, "base": "0", "last_price": "1", "state": "running",
+                             "retired_round_trips": 0, "engine": None, "orders": {}}},
+               {"growth_capital_history": {"entries": [[NOW - days_at_level * DAY_MS, "1000"]]},
+                "capital_history": {"entries": [[NOW - days_at_level * DAY_MS, "2900"]]},
+                "books_checks": {"entries": [[NOW - k * DAY_MS, [] if checks_ok else ["mismatch"]] for k in range(1, 6)]}})
+    store.record_equity(NOW - 7 * DAY_MS, "2800", {"twin_total": "2800"})
+    store.record_equity(NOW, "2800", {"twin_total": "2800"})
+
+
+def test_running_since_restarts_after_every_exit(store):
+    from mexcbot.review import running_since
+    store.save({}, {}, events=[("ENA/USDT", NOW - 9 * DAY_MS, "grid_started", ""),
+                               ("ENA/USDT", NOW - 6 * DAY_MS, "grid_started", "re-centred"),
+                               ("ENA/USDT", NOW - 5 * DAY_MS, "crash_exit", ""),
+                               ("ENA/USDT", NOW - 2 * DAY_MS, "grid_started", ""),
+                               ("BTC/USDT", NOW - 1 * DAY_MS, "trend_exit", "")])
+    assert running_since(store, "ENA/USDT", NOW) == NOW - 2 * DAY_MS  # a re-centre does not reset it
+    store.save({}, {}, events=[("ENA/USDT", NOW - DAY_MS, "trend_exit", "")])
+    assert running_since(store, "ENA/USDT", NOW) is None
+
+
+def test_auto_step_goes_when_every_check_passes(store):
+    from mexcbot.review import auto_step
+    auto_store(store)
+    d = auto_step(auto_config(), store, NOW, D(2800), D(2900), D(3400), NOW - 4 * DAY_MS)
+    assert d.go and d.step == 700  # the plan's step: a quarter of the bot's value
+
+
+def test_auto_step_waits_for_trading_level_books_and_no_deep_loss(store):
+    from mexcbot.review import auto_step
+    auto_store(store, days_at_level=4, checks_ok=False)
+    d = auto_step(auto_config(), store, NOW, D(2550), D(2900), D(3400), None)
+    text = " ".join(d.reasons)
+    for part in ("4 of 7 days", "mismatch", "not trading", "12.1% below the money put in"):
+        assert part in text, part
+    assert not d.go
+    auto_store(store)
+    d = auto_step(auto_config(), store, NOW, D(2800), D(2900), D(3400), NOW - DAY_MS)
+    assert d.reasons == ["grid trading 1.0 of 3 days"]
+
+
+def test_auto_step_keeps_the_buffer_and_the_share_cap(store):
+    from mexcbot.review import auto_step
+    auto_store(store)
+    d = auto_step(auto_config(max_share_pct=None), store, NOW, D(2800), D(2900), D(1400), NOW - 4 * DAY_MS)
+    assert d.go and d.step == 400  # only 400 above the 1000 buffer
+    d = auto_step(auto_config(), store, NOW, D(2800), D(2900), D(2000), NOW - 4 * DAY_MS)
+    assert d.go and d.step == 400  # 67% of the 4800 trading money is 3216: room for 416, in steps of 50
+    d = auto_step(auto_config(), store, NOW, D(2800), D(2900), D(1100), NOW - 4 * DAY_MS)
+    assert not d.go and "67% share" in " ".join(d.reasons)
+
+
+async def test_grow_capital_adds_to_the_running_grid_without_selling():
+    from mexcbot.runner import grow_capital
+    bot, broker, exchange = await started_bot()
+    coins, budget = bot.base, bot.initial_budget
+    exchange.free["USDT"] += D(300)
+    config = BotConfig.model_validate({"mode": "live", "capital_usdt": 800, "pairs": {"BTC/USDT": {"weight": 1}}})
+    shares = await grow_capital([bot], [], None, config, D(300))
+    assert shares == {"BTC/USDT": D(300)} and bot.initial_budget == budget + 300 and bot.base == coins
+
+
+def test_auto_capital_raises_the_configured_capital(store):
+    from mexcbot.review import AUTO_KEY, with_auto_capital
+    config = auto_config()
+    assert with_auto_capital(config, store) is config
+    store.save({}, {AUTO_KEY: {"added": "700", "entries": [[NOW, "700"]]}})
+    assert with_auto_capital(config, store).capital_usdt == 1700 and config.capital_usdt == 1000
