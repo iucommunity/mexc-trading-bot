@@ -41,6 +41,8 @@ class MexcClient:
         await self._ex.close()
 
     async def load_markets(self, symbols: list[str]) -> dict[str, MarketInfo]:
+        # Measure the clock drift first: ccxt's market loading starts with a signed request.
+        await self._ex.load_time_difference()
         await self._ex.load_markets()
         missing = [s for s in symbols if s not in self._ex.markets]
         if missing:

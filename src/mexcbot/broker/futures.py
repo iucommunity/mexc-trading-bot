@@ -62,7 +62,10 @@ class LiveFuturesBroker:
         self._loaded = False
 
     async def _markets(self) -> None:
+        """Load markets once - with adjustForTimeDifference this also measures the clock drift,
+        so it must come before any signed request."""
         if not self._loaded:
+            await self.ex.load_time_difference()  # market loading starts with a signed request
             await self.ex.load_markets()
             self._loaded = True
 
@@ -88,6 +91,7 @@ class LiveFuturesBroker:
         await self._transfer(amount, "swap", "spot")
 
     async def _transfer(self, amount: Decimal, source: str, target: str) -> None:
+        await self._markets()
         amount = cents(amount)
         if amount <= 0:
             return
@@ -99,6 +103,7 @@ class LiveFuturesBroker:
             raise BrokerError(f"transfer {amount} USDT {source}->{target} failed: {e}") from e
 
     async def futures_free_usdt(self) -> Decimal:
+        await self._markets()
         balance = await self.ex.fetch_balance({"type": "swap"})
         return to_decimal((balance.get("free") or {}).get("USDT") or 0)
 
@@ -139,6 +144,7 @@ class LiveFuturesBroker:
         return ShortFill(filled, to_decimal(order.get("average") or order["price"]), fee_cost)
 
     async def short_position(self, symbol: str) -> Position | None:
+        await self._markets()
         for p in await self.ex.fetch_positions([swap_symbol(symbol)]):
             if p.get("side") == "short" and p.get("contracts"):
                 return Position(int(to_decimal(p["contracts"])), to_decimal(p.get("entryPrice") or 0))
